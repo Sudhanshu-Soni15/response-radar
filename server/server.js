@@ -1,0 +1,443 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import mongoose from "mongoose";
+import { fileURLToPath } from "node:url";
+import { Comparison, Contract, Suite, SuiteRun, connectDatabase, isDatabaseConfigured, isDatabaseConnected } from "./db.js";
+import { compareResponses, parseJson } from "./comparison.js";
+import { executeLiveRequest } from "./live-request.js";
+import { analyzePerformanceMeasurements } from "./performance-analytics.js";
+import { validateResponse, generateSchema } from "./contract-validator.js";
+import { runSuite } from "./suite-runner.js";
+
+dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
+
+const PORT = Number(process.env.PORT) || 5000;
+const validSource = (source) => typeof source === "string" && source.trim().length > 0 && source.trim().length <= 60;
+const DEFAULT_FRONTEND_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+function configuredFrontendOrigins(value = process.env.FRONTEND_ORIGINS) {
+  if (typeof value !== "string" || !value.trim()) return DEFAULT_FRONTEND_ORIGINS;
+  return value.split(",").map((entry) => entry.trim()).filter((origin) => {
+    try {
+      const parsed = new URL(origin);
+      return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username && !parsed.password && parsed.origin === origin && parsed.pathname === "/";
+    } catch { return false; }
+  });
+}
+
+function createLiveRequestRateLimiter({ limit = 30, windowMs = 60_000 } = {}) {
+  const clients = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = req.ip || req.socket.remoteAddress || "unknown";
+    let client = clients.get(key);
+    if (!client || now - client.start >= windowMs) {
+      client = { start: now, count: 0 };
+      clients.set(key, client);
+    }
+    client.count += 1;
+    if (clients.size > 10_000) {
+      for (const [address, entry] of clients) if (now - entry.start >= windowMs) clients.delete(address);
+      if (clients.size > 10_000) clients.delete(clients.keys().next().value);
+    }
+    if (client.count > limit) {
+      res.set("Retry-After", String(Math.max(1, Math.ceil((windowMs - (now - client.start)) / 1000))));
+      return res.status(429).json({ success: false, error: "Too many live API requests. Please retry shortly." });
+    }
+    return next();
+  };
+}
+
+function performanceHistoryPipeline({ contractId, suiteId, limit, includeIncomplete = false }) {
+  const suiteMatch = suiteId ? [{ $match: { suiteId } }] : [];
+  const resultMatch = {
+    ...(!includeIncomplete ? { "results.responseTimeMs": { $type: "number", $gte: 0 } } : {}),
+    ...(contractId ? { "results.contractId": contractId } : {}),
+  };
+  return [
+    ...suiteMatch,
+    { $unwind: { path: "$results", includeArrayIndex: "resultIndex" } },
+    ...(Object.keys(resultMatch).length ? [{ $match: resultMatch }] : []),
+    { $project: {
+      _id: 0,
+      runId: { $toString: "$_id" },
+      resultIndex: 1,
+      timestamp: { $convert: {
+        input: { $ifNull: ["$results.finishedAt", { $ifNull: ["$results.startedAt", "$createdAt"] }] },
+        to: "date", onError: null, onNull: null,
+      } },
+      responseTimeMs: { $ifNull: ["$results.responseTimeMs", null] },
+      contractId: { $ifNull: ["$results.contractId", null] },
+      contractName: { $ifNull: ["$results.contractName", null] },
+      url: { $ifNull: ["$results.url", null] },
+      suiteId: 1,
+      suiteName: { $ifNull: ["$suiteName", null] },
+      httpStatus: { $ifNull: ["$results.httpStatus", null] },
+      outcome: { $ifNull: ["$results.status", null] },
+      requestStatus: { $ifNull: ["$results.requestStatus", null] },
+    } },
+    { $sort: { timestamp: -1, suiteId: 1, runId: 1, resultIndex: 1 } },
+    { $project: {
+      timestamp: 1, responseTimeMs: 1, contractId: 1, contractName: 1,
+      url: 1, suiteId: 1, suiteName: 1, httpStatus: 1, outcome: 1, requestStatus: 1,
+    } },
+    { $limit: limit },
+  ];
+}
+
+export function parseComparisonPayload(body) {
+  const { baseline, latest, name = "Untitled comparison", source = "API comparison" } = body ?? {};
+  if (baseline === undefined || latest === undefined) throw new Error("Both baseline and latest JSON responses are required.");
+  const baselineJson = parseJson(baseline, "Baseline response");
+  const latestJson = parseJson(latest, "Latest response");
+  if (baselineJson === null || latestJson === null || typeof baselineJson !== "object" || typeof latestJson !== "object") throw new Error("Responses must be JSON objects or arrays.");
+  if (typeof name !== "string" || name.trim().length === 0 || name.trim().length > 140) throw new Error("Comparison name must be between 1 and 140 characters.");
+  if (!validSource(source)) throw new Error("Comparison source must be between 1 and 60 characters.");
+  return { name: name.trim(), source: source.trim(), baseline: baselineJson, latest: latestJson };
+}
+
+const serializeComparison = (item) => ({
+  id: String(item._id), name: item.name, baseline: item.baseline, latest: item.latest,
+  result: item.result, source: item.source, timestamp: item.createdAt,
+});
+
+const serializeContract = (item) => ({
+  id: String(item._id), name: item.name, url: item.url, baseline: item.baseline,
+  baselineStatus: item.baselineStatus, validationRules: item.validationRules ?? null,
+  lastComparisonResult: item.lastComparisonResult,
+  createdAt: item.createdAt, updatedAt: item.updatedAt,
+});
+
+export function createApp({ model = Comparison, contractModel = Contract, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
+  const app = express();
+  app.use(cors({ origin: allowedOrigins }));
+  app.use(express.json({ limit: "1mb" }));
+  const liveRequestLimiter = createLiveRequestRateLimiter({ limit: liveRequestRateLimit, windowMs: liveRequestRateWindowMs });
+
+  app.get("/api/health", (req, res) => {
+    const databaseConnectedNow = databaseConnected();
+    res.json({
+      success: true, app: "ResponseRadar", message: "Backend is running successfully",
+      database: { configured: isDatabaseConfigured(), connected: databaseConnectedNow, status: databaseConnectedNow ? "connected" : "unavailable" },
+    });
+  });
+
+  app.post("/api/compare", (req, res) => {
+    try {
+      const { baseline, latest } = parseComparisonPayload({ ...req.body, name: req.body?.name || "Comparison", source: req.body?.source || "API comparison" });
+      return res.json({ success: true, ...compareResponses(baseline, latest) });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+  });
+
+  app.post("/api/live-request", liveRequestLimiter, async (req, res) => {
+    const { url } = req.body ?? {};
+    if (!url || typeof url !== "string" || url.trim().length === 0) return res.status(400).json({ success: false, error: "A valid URL is required." });
+    try { const result = await performLiveRequest(url.trim()); return res.json({ success: true, ...result }); }
+    catch (error) { return res.status(400).json({ success: false, error: error.message }); }
+  });
+
+  app.get("/api/comparisons", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable. Local history remains available in your browser." });
+    try {
+      const comparisons = await model.find({}).sort({ createdAt: -1 }).limit(100).lean();
+      return res.json({ success: true, comparisons: comparisons.map(serializeComparison) });
+    } catch { return res.status(500).json({ success: false, error: "Saved comparisons could not be retrieved." }); }
+  });
+
+  app.post("/api/comparisons", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable. This comparison was not saved to Atlas." });
+    try {
+      const payload = parseComparisonPayload(req.body);
+      const result = compareResponses(payload.baseline, payload.latest);
+      const comparison = await model.create({ ...payload, result });
+      return res.status(201).json({ success: true, comparison: serializeComparison(comparison) });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Comparison could not be saved." }); }
+  });
+
+  app.delete("/api/comparisons", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable. Atlas history was not changed." });
+    try { const deleted = await model.deleteMany({}); return res.json({ success: true, deletedCount: deleted.deletedCount }); }
+    catch { return res.status(500).json({ success: false, error: "Saved comparisons could not be cleared." }); }
+  });
+
+  app.get("/api/contracts", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    try { const items = await contractModel.find({}).sort({ updatedAt: -1 }).limit(50).lean(); return res.json({ success: true, contracts: items.map(serializeContract) }); }
+    catch { return res.status(500).json({ success: false, error: "Contracts could not be retrieved." }); }
+  });
+
+  app.post("/api/contracts", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    const { name, url, baseline, baselineStatus, validationRules } = req.body ?? {};
+    if (!name || !url || baseline === undefined) return res.status(400).json({ success: false, error: "Name, URL, and baseline are required." });
+    try { const contract = await contractModel.create({ name, url, baseline, baselineStatus, validationRules: validationRules ?? null }); return res.status(201).json({ success: true, contract: serializeContract(contract) }); }
+    catch (error) { return res.status(400).json({ success: false, error: error.message || "Contract could not be created." }); }
+  });
+
+  app.put("/api/contracts/:id", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    try {
+      const update = {};
+      if (req.body?.baseline !== undefined) update.baseline = req.body.baseline;
+      if (req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
+      if (req.body?.name) update.name = req.body.name;
+      if (req.body?.validationRules !== undefined) update.validationRules = req.body.validationRules;
+      if (req.body?.lastComparisonResult !== undefined) update.lastComparisonResult = req.body.lastComparisonResult;
+      const contract = await contractModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      return res.json({ success: true, contract: serializeContract(contract) });
+    } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Contract could not be updated." }); }
+  });
+
+  app.post("/api/contracts/:id/validate", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    const { response } = req.body ?? {};
+    if (response === undefined) return res.status(400).json({ success: false, error: "A response payload is required." });
+    try {
+      const contract = await contractModel.findById(req.params.id).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      const rules = Array.isArray(contract.validationRules) ? contract.validationRules : [];
+      const result = validateResponse(response, rules);
+      return res.json({ success: true, contractName: contract.name, ...result });
+    } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Validation could not be completed." }); }
+  });
+
+  app.post("/api/validate", (req, res) => {
+    // Stateless validation — no DB required. Useful for local fallback.
+    const { response, rules } = req.body ?? {};
+    if (response === undefined) return res.status(400).json({ success: false, error: "A response payload is required." });
+    try {
+      const result = validateResponse(response, Array.isArray(rules) ? rules : []);
+      return res.json({ success: true, ...result });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Validation failed." }); }
+  });
+
+  app.post("/api/generate-schema", (req, res) => {
+    const { sample } = req.body ?? {};
+    if (sample === undefined) return res.status(400).json({ success: false, error: "A sample JSON value is required." });
+    try {
+      const rules = generateSchema(sample);
+      return res.json({ success: true, rules });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Schema generation failed." }); }
+  });
+
+  app.delete("/api/contracts/:id", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    try {
+      const result = await contractModel.findByIdAndDelete(req.params.id);
+      if (!result) return res.status(404).json({ success: false, error: "Contract not found." });
+      return res.json({ success: true });
+    } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Contract could not be deleted." }); }
+  });
+
+  app.use((error, req, res, next) => {
+    if (error instanceof SyntaxError && "body" in error) return res.status(400).json({ success: false, error: "Request body contains invalid JSON." });
+    return next(error);
+  });
+
+  // ── Suite CRUD ───────────────────────────────────────────────────────────
+  const dbGuard = (res) => res.status(503).json({ success: false, error: "Database is unavailable." });
+  const castGuard = (error, res) => res.status(error.name === "CastError" ? 400 : 500)
+    .json({ success: false, error: error.name === "CastError" ? "Invalid ID." : "Operation failed." });
+
+  const serializeSuite = (s) => ({
+    id: String(s._id), name: s.name, description: s.description || "",
+    contractIds: s.contractIds || [],
+    createdAt: s.createdAt, updatedAt: s.updatedAt,
+  });
+  const serializeRun = (r) => ({
+    id: String(r._id), suiteId: r.suiteId, suiteName: r.suiteName,
+    status: r.status, durationMs: r.durationMs, summary: r.summary,
+    results: r.results, createdAt: r.createdAt,
+  });
+
+  app.get("/api/performance/history", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    const { contractId, suiteId } = req.query;
+    if ([contractId, suiteId].some((value) => value !== undefined &&
+      (typeof value !== "string" || !value.trim() || value.trim().length > 128))) {
+      return res.status(400).json({ success: false, error: "Contract and suite filters must be non-empty IDs of at most 128 characters." });
+    }
+    const rawLimit = req.query.limit;
+    let limit = 100;
+    if (rawLimit !== undefined) {
+      if (typeof rawLimit !== "string" || !/^\d+$/.test(rawLimit)) {
+        return res.status(400).json({ success: false, error: "Limit must be an integer between 1 and 500." });
+      }
+      limit = Number(rawLimit);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        return res.status(400).json({ success: false, error: "Limit must be an integer between 1 and 500." });
+      }
+    }
+
+    try {
+      const measurements = await suiteRunModel.aggregate(performanceHistoryPipeline({
+        contractId: contractId?.trim(), suiteId: suiteId?.trim(), limit,
+      }));
+      return res.json({ success: true, measurements });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  app.get("/api/performance/analytics", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    const { contractId, suiteId } = req.query;
+    if ([contractId, suiteId].some((value) => value !== undefined &&
+      (typeof value !== "string" || !value.trim() || value.trim().length > 128))) {
+      return res.status(400).json({ success: false, error: "Contract and suite filters must be non-empty IDs of at most 128 characters." });
+    }
+    const parseInteger = (name, raw, fallback, min, max) => {
+      if (raw === undefined) return fallback;
+      if (typeof raw !== "string" || !/^\d+$/.test(raw)) throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+      const parsed = Number(raw);
+      if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) throw new Error(`${name} must be an integer between ${min} and ${max}.`);
+      return parsed;
+    };
+    let limit;
+    let slowThresholdMs;
+    let regressionPercent;
+    try {
+      limit = parseInteger("Limit", req.query.limit, 100, 1, 500);
+      slowThresholdMs = parseInteger("slowThresholdMs", req.query.slowThresholdMs, 1000, 1, 60_000);
+      regressionPercent = parseInteger("regressionPercent", req.query.regressionPercent, 50, 1, 1000);
+    } catch (error) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+
+    try {
+      const measurements = await suiteRunModel.aggregate(performanceHistoryPipeline({
+        contractId: contractId?.trim(), suiteId: suiteId?.trim(), limit, includeIncomplete: true,
+      }));
+      return res.json({
+        success: true,
+        ...analyzePerformanceMeasurements(measurements, { limit, slowThresholdMs, regressionPercent }),
+      });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  app.get("/api/suites", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const suites = await suiteModel.find({}).sort({ updatedAt: -1 }).limit(50).lean();
+      return res.json({ success: true, suites: suites.map(serializeSuite) });
+    } catch { return res.status(500).json({ success: false, error: "Suites could not be retrieved." }); }
+  });
+
+  app.post("/api/suites", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    const { name, description = "", contractIds = [] } = req.body ?? {};
+    if (!name || typeof name !== "string" || name.trim().length === 0) return res.status(400).json({ success: false, error: "Suite name is required." });
+    if (name.trim().length > 140) return res.status(400).json({ success: false, error: "Suite name must be 140 characters or fewer." });
+    if (!Array.isArray(contractIds)) return res.status(400).json({ success: false, error: "contractIds must be an array." });
+    const unique = [...new Set(contractIds.map(String))];
+    try {
+      const suite = await suiteModel.create({ name: name.trim(), description: String(description).trim().slice(0, 500), contractIds: unique });
+      return res.status(201).json({ success: true, suite: serializeSuite(suite) });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Suite could not be created." }); }
+  });
+
+  app.get("/api/suites/:id", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const suite = await suiteModel.findById(req.params.id).lean();
+      if (!suite) return res.status(404).json({ success: false, error: "Suite not found." });
+      return res.json({ success: true, suite: serializeSuite(suite) });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  app.put("/api/suites/:id", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const update = {};
+      if (req.body?.name) update.name = String(req.body.name).trim().slice(0, 140);
+      if (req.body?.description !== undefined) update.description = String(req.body.description).trim().slice(0, 500);
+      if (Array.isArray(req.body?.contractIds)) update.contractIds = [...new Set(req.body.contractIds.map(String))];
+      const suite = await suiteModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
+      if (!suite) return res.status(404).json({ success: false, error: "Suite not found." });
+      return res.json({ success: true, suite: serializeSuite(suite) });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  app.delete("/api/suites/:id", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const suite = await suiteModel.findByIdAndDelete(req.params.id);
+      if (!suite) return res.status(404).json({ success: false, error: "Suite not found." });
+      // Clean up run history for this suite
+      await suiteRunModel.deleteMany({ suiteId: req.params.id }).catch(() => {});
+      return res.json({ success: true });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  // Track in-flight suite runs to prevent duplicate execution
+  const runningIds = new Set();
+
+  app.post("/api/suites/:id/run", liveRequestLimiter, async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    if (runningIds.has(req.params.id)) return res.status(409).json({ success: false, error: "This suite is already running." });
+    runningIds.add(req.params.id);
+    try {
+      const suite = await suiteModel.findById(req.params.id).lean();
+      if (!suite) return res.status(404).json({ success: false, error: "Suite not found." });
+
+      // Resolve contract objects
+      const ids = [...new Set((suite.contractIds || []).map(String))];
+      const validIds = ids.filter((id) => mongoose.isValidObjectId(id));
+      let docs = [];
+      let lookupError = null;
+      if (validIds.length) {
+        try { docs = await contractModel.find({ _id: { $in: validIds } }).lean(); }
+        catch (error) { lookupError = error; }
+      }
+      const map = new Map(docs.map((doc) => [String(doc._id), doc]));
+      const contracts = ids.map((id) => {
+        if (!mongoose.isValidObjectId(id)) return { id, name: "Invalid contract reference", missingReason: `Invalid contract ID: ${id || "(empty)"}` };
+        const contract = map.get(id);
+        if (!contract) return { id, name: "Unavailable contract", missingReason: lookupError
+          ? `Contract lookup unavailable: ${lookupError.message || "database lookup failed"}`
+          : `Contract ${id} was deleted or could not be found.` };
+        return {
+          id: String(contract._id), name: contract.name, url: contract.url,
+          baseline: contract.baseline ?? null,
+          validationRules: contract.validationRules ?? null,
+        };
+      });
+
+      const runResult = await runSuite(contracts, performLiveRequest);
+
+      const runDoc = await suiteRunModel.create({
+        suiteId: req.params.id,
+        suiteName: suite.name,
+        status: runResult.overallStatus,
+        durationMs: runResult.durationMs,
+        summary: runResult.summary,
+        results: runResult.results,
+      });
+
+      return res.json({ success: true, run: serializeRun(runDoc) });
+    } catch (error) {
+      return castGuard(error, res);
+    } finally {
+      runningIds.delete(req.params.id);
+    }
+  });
+
+  app.get("/api/suites/:id/runs", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const runs = await suiteRunModel.find({ suiteId: req.params.id }).sort({ createdAt: -1 }).limit(20).lean();
+      return res.json({ success: true, runs: runs.map(serializeRun) });
+    } catch (error) { return castGuard(error, res); }
+  });
+
+  return app;
+}
+
+const app = createApp();
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  app.listen(PORT, () => console.log(`ResponseRadar backend running on port ${PORT}`));
+  connectDatabase();
+}
+
+export default app;

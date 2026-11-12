@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+client/node_modules/
+server/node_modules/
+
+# Build files
+dist/
+client/dist/
+coverage/
+
+# Environment secrets
+.env
+.env.*
+server/.env
+
+# Allow example environment files
+!.env.example
+
+# Local archives
+Response Radar.rar

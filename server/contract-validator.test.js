@@ -1,0 +1,420 @@
+/**
+ * contract-validator.test.js
+ * --------------------------
+ * Tests for the pure contract validation engine.
+ * No network, no database, no external dependencies.
+ */
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  generateSchema,
+  inferArrayItemType,
+  getAtPath,
+  validateResponse,
+  jsonType,
+} from "./contract-validator.js";
+
+// ── jsonType ─────────────────────────────────────────────────────────────────
+
+test("jsonType: null", () => assert.equal(jsonType(null), "null"));
+test("jsonType: array", () => assert.equal(jsonType([]), "array"));
+test("jsonType: object", () => assert.equal(jsonType({}), "object"));
+test("jsonType: string", () => assert.equal(jsonType("hi"), "string"));
+test("jsonType: number", () => assert.equal(jsonType(42), "number"));
+test("jsonType: boolean", () => assert.equal(jsonType(false), "boolean"));
+
+// ── getAtPath ─────────────────────────────────────────────────────────────────
+
+test("getAtPath: top-level key", () => {
+  assert.equal(getAtPath({ id: 1 }, "id"), 1);
+});
+test("getAtPath: nested key", () => {
+  assert.equal(getAtPath({ user: { name: "Aarav" } }, "user.name"), "Aarav");
+});
+test("getAtPath: array index", () => {
+  assert.equal(getAtPath({ items: ["a", "b"] }, "items[0]"), "a");
+});
+test("getAtPath: nested after array index", () => {
+  assert.equal(getAtPath({ items: [{ id: 7 }] }, "items[0].id"), 7);
+});
+test("getAtPath: missing key returns undefined", () => {
+  assert.equal(getAtPath({ id: 1 }, "missing"), undefined);
+});
+test("getAtPath: response path returns root", () => {
+  const obj = { id: 1 };
+  assert.equal(getAtPath(obj, "response"), obj);
+});
+test("getAtPath: empty path returns root", () => {
+  const obj = { id: 1 };
+  assert.equal(getAtPath(obj, ""), obj);
+});
+
+// ── inferArrayItemType ────────────────────────────────────────────────────────
+
+test("inferArrayItemType: empty array → null", () => {
+  assert.equal(inferArrayItemType([]), null);
+});
+test("inferArrayItemType: uniform numbers → { type: 'number' }", () => {
+  assert.deepEqual(inferArrayItemType([1, 2, 3]), { type: "number" });
+});
+test("inferArrayItemType: uniform objects → { type: 'object' }", () => {
+  assert.deepEqual(inferArrayItemType([{ a: 1 }, { b: 2 }]), { type: "object" });
+});
+test("inferArrayItemType: mixed types → null", () => {
+  assert.equal(inferArrayItemType([1, "two", true]), null);
+});
+
+// ── generateSchema ────────────────────────────────────────────────────────────
+
+test("generateSchema: flat object produces one rule per field", () => {
+  const rules = generateSchema({ id: 1, name: "Alice" });
+  const paths = rules.map((r) => r.path);
+  assert.ok(paths.includes("id"));
+  assert.ok(paths.includes("name"));
+});
+
+test("generateSchema: fields default to required=false", () => {
+  const rules = generateSchema({ id: 1 });
+  assert.equal(rules.every((r) => r.required === false), true);
+});
+
+test("generateSchema: nested object produces rules for nested paths", () => {
+  const rules = generateSchema({ user: { id: 1, email: "a@b.com" } });
+  const paths = rules.map((r) => r.path);
+  assert.ok(paths.includes("user"));
+  assert.ok(paths.includes("user.id"));
+  assert.ok(paths.includes("user.email"));
+});
+
+test("generateSchema: array produces an array rule", () => {
+  const rules = generateSchema({ items: [1, 2, 3] });
+  const arrayRule = rules.find((r) => r.path === "items");
+  assert.equal(arrayRule?.type, "array");
+  assert.deepEqual(arrayRule?.items, { type: "number" });
+});
+
+test("generateSchema: primitive root produces one rule", () => {
+  const rules = generateSchema(42);
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].type, "number");
+});
+
+test("generateSchema: root arrays generate item field rules", () => {
+  const rules = generateSchema([{ id: 1 }, { id: 2, label: "x" }]);
+  assert.ok(rules.some((rule) => rule.path === "response" && rule.type === "array"));
+  assert.ok(rules.some((rule) => rule.path === "response[0].id"));
+  assert.ok(rules.some((rule) => rule.path === "response[0].label"));
+});
+
+test("validateResponse: generated root array object schema validates later items", () => {
+  const rules = generateSchema([{ id: 1, user: { email: "a@example.com" } }]);
+  const invalid = validateResponse([{ id: 1, user: { email: "a@example.com" } }, { id: "bad", user: { email: "b@example.com" } }], rules);
+  assert.ok(invalid.issues.some((issue) => issue.path === "response[1].id" && issue.rule === "type"));
+
+  const valid = validateResponse([{ id: 1, user: { email: "a@example.com" } }, { id: 2, user: { email: "b@example.com" } }], rules);
+  assert.equal(valid.passed, true);
+  assert.equal(valid.issues.length, 0);
+});
+
+// ── validateResponse — passing cases ─────────────────────────────────────────
+
+test("validateResponse: empty rules always passes", () => {
+  const result = validateResponse({ id: 1 }, []);
+  assert.equal(result.passed, true);
+  assert.equal(result.issues.length, 0);
+});
+
+test("validateResponse: null rules array passes", () => {
+  const result = validateResponse({ id: 1 }, null);
+  assert.equal(result.passed, true);
+});
+
+test("validateResponse: response satisfies all rules", () => {
+  const rules = [
+    { path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+    { path: "name", type: "string", required: true, allowedValues: null, additionalFields: "allow", items: null },
+  ];
+  const result = validateResponse({ id: 1, name: "Alice" }, rules);
+  assert.equal(result.passed, true);
+  assert.equal(result.issues.length, 0);
+});
+
+// ── validateResponse — required fields ───────────────────────────────────────
+
+test("validateResponse: missing required field → error", () => {
+  const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ name: "Alice" }, rules);
+  assert.equal(result.passed, false);
+  assert.equal(result.issues.length, 1);
+  assert.equal(result.issues[0].rule, "required");
+  assert.equal(result.issues[0].path, "id");
+});
+
+test("validateResponse: missing optional field → no error", () => {
+  const rules = [{ path: "optional_field", type: "string", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ id: 1 }, rules);
+  assert.equal(result.passed, true);
+  assert.equal(result.issues.length, 0);
+});
+
+// ── validateResponse — type mismatches ────────────────────────────────────────
+
+test("validateResponse: number field contains string → error", () => {
+  const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ id: "42" }, rules);
+  assert.equal(result.passed, false);
+  const issue = result.issues.find((i) => i.rule === "type");
+  assert.ok(issue);
+  assert.equal(issue.expected, "number");
+  assert.equal(issue.actual, "string");
+});
+
+test("validateResponse: boolean field contains number → error", () => {
+  const rules = [{ path: "active", type: "boolean", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ active: 1 }, rules);
+  const issue = result.issues.find((i) => i.rule === "type");
+  assert.ok(issue);
+  assert.equal(issue.actual, "number");
+});
+
+test("validateResponse: null type rule accepts null value", () => {
+  const rules = [{ path: "deletedAt", type: "null", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ deletedAt: null }, rules);
+  assert.equal(result.passed, true);
+});
+
+test("validateResponse: any type rule accepts any value", () => {
+  const rules = [{ path: "meta", type: "any", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  assert.equal(validateResponse({ meta: 1 }, rules).passed, true);
+  assert.equal(validateResponse({ meta: "str" }, rules).passed, true);
+  assert.equal(validateResponse({ meta: null }, rules).passed, true);
+});
+
+// ── validateResponse — nested objects ────────────────────────────────────────
+
+test("validateResponse: nested required field missing → error", () => {
+  const rules = [
+    { path: "user", type: "object", required: true, allowedValues: null, additionalFields: "allow", items: null },
+    { path: "user.id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+  ];
+  const result = validateResponse({ user: { name: "Alice" } }, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.path === "user.id" && i.rule === "required"));
+});
+
+test("validateResponse: nested type mismatch → error", () => {
+  const rules = [{ path: "user.id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ user: { id: "not-a-number" } }, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.rule === "type" && i.path === "user.id"));
+});
+
+// ── validateResponse — arrays ─────────────────────────────────────────────────
+
+test("validateResponse: empty array passes array type check", () => {
+  const rules = [{ path: "tags", type: "array", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ tags: [] }, rules);
+  assert.equal(result.passed, true);
+});
+
+test("validateResponse: array item type mismatch → error", () => {
+  const rules = [{ path: "ids", type: "array", required: false, allowedValues: null, additionalFields: "allow", items: { type: "number" } }];
+  const result = validateResponse({ ids: [1, "two", 3] }, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.rule === "array_item_type" && i.path === "ids[1]"));
+});
+
+test("validateResponse: validates every legacy array item with precise paths", () => {
+  const rules = [
+    { path: "items", type: "array", required: true, additionalFields: "allow", items: { type: "object" } },
+    { path: "items[0].id", type: "number", required: true, additionalFields: "allow" },
+  ];
+  const result = validateResponse({ items: [{ id: 1 }, { id: "bad" }, {}] }, rules);
+  assert.ok(result.issues.some((issue) => issue.path === "items[1].id" && issue.rule === "type"));
+  assert.ok(result.issues.some((issue) => issue.path === "items[2].id" && issue.rule === "required"));
+  assert.equal(result.summary.total, 2);
+  assert.equal(result.summary.failed, 1);
+});
+
+test("validateResponse: nested arrays validate each object item", () => {
+  const rules = [{ path: "groups", type: "array", items: { type: "object" } },
+    { path: "groups[0].items", type: "array", items: { type: "object" } },
+    { path: "groups[0].items[0].id", type: "number", required: true }];
+  const result = validateResponse({ groups: [{ items: [{ id: 1 }, {}] }, { items: [{ id: "bad" }] }] }, rules);
+  assert.ok(result.issues.some((issue) => issue.path === "groups[0].items[1].id" && issue.rule === "required"));
+  assert.ok(result.issues.some((issue) => issue.path === "groups[1].items[0].id" && issue.rule === "type"));
+});
+
+test("validateResponse: root array and null values are checked", () => {
+  const arrayRules = [{ path: "response", type: "array", items: { type: "number" } }];
+  assert.equal(validateResponse([], arrayRules).passed, true);
+  const nullRules = [{ path: "response", type: "null", required: true }];
+  assert.equal(validateResponse(null, nullRules).passed, true);
+  assert.equal(validateResponse({ value: null }, [{ path: "value", type: "string" }]).issues[0].actual, "null");
+});
+
+test("validateResponse: no items schema → array item types not checked", () => {
+  const rules = [{ path: "data", type: "array", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse({ data: [1, "two", true] }, rules);
+  assert.equal(result.passed, true);
+});
+
+// ── validateResponse — null response ─────────────────────────────────────────
+
+test("validateResponse: null response with rules → error", () => {
+  const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+  const result = validateResponse(null, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.rule === "not_null"));
+});
+
+// ── validateResponse — allowed values ────────────────────────────────────────
+
+test("validateResponse: value in allowedValues → passes", () => {
+  const rules = [{ path: "status", type: "string", required: true, allowedValues: ["active", "inactive"], additionalFields: "allow", items: null }];
+  const result = validateResponse({ status: "active" }, rules);
+  assert.equal(result.passed, true);
+});
+
+test("validateResponse: value not in allowedValues → error", () => {
+  const rules = [{ path: "status", type: "string", required: true, allowedValues: ["active", "inactive"], additionalFields: "allow", items: null }];
+  const result = validateResponse({ status: "deleted" }, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.rule === "allowed_values"));
+});
+
+test("validateResponse: object value in allowedValues matches by deep equality", () => {
+  const rules = [{ path: "role", type: "object", required: false, allowedValues: [{ name: "admin" }], additionalFields: "allow", items: null }];
+  const result = validateResponse({ role: { name: "admin" } }, rules);
+  assert.equal(result.passed, true);
+});
+
+// ── validateResponse — additional fields ──────────────────────────────────────
+
+test("validateResponse: additional field with warn policy → warning not error", () => {
+  const rules = [
+    { path: "", type: "object", required: false, allowedValues: null, additionalFields: "warn", items: null },
+    { path: "id", type: "number", required: false, allowedValues: null, additionalFields: "allow", items: null },
+  ];
+  // "extra" is not in the known fields
+  const result = validateResponse({ id: 1, extra: "surprise" }, rules);
+  assert.ok(result.issues.some((i) => i.severity === "warning" && i.rule === "additional_field"));
+  assert.equal(result.passed, true); // warnings don't fail
+});
+
+test("validateResponse: additional field with error policy → error", () => {
+  const rules = [
+    { path: "", type: "object", required: false, allowedValues: null, additionalFields: "error", items: null },
+    { path: "id", type: "number", required: false, allowedValues: null, additionalFields: "allow", items: null },
+  ];
+  const result = validateResponse({ id: 1, extra: "bad" }, rules);
+  assert.equal(result.passed, false);
+  assert.ok(result.issues.some((i) => i.severity === "error" && i.rule === "additional_field"));
+});
+
+test("validateResponse: additional field with allow policy → no issue", () => {
+  const rules = [
+    { path: "id", type: "number", required: false, allowedValues: null, additionalFields: "allow", items: null },
+  ];
+  const result = validateResponse({ id: 1, extra: "ok" }, rules);
+  assert.equal(result.passed, true);
+  assert.equal(result.issues.length, 0);
+});
+
+// ── validateResponse — older contracts without validationRules ────────────────
+
+test("validateResponse: undefined rules treats as empty → passes", () => {
+  const result = validateResponse({ id: 1 }, undefined);
+  assert.equal(result.passed, true);
+});
+
+test("validateResponse: null rules array → passes (no rules configured)", () => {
+  const result = validateResponse({ id: 1 }, null);
+  assert.equal(result.passed, true);
+});
+
+// ── summary counts ────────────────────────────────────────────────────────────
+
+test("validateResponse: summary counts are accurate", () => {
+  const rules = [
+    { path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+    { path: "name", type: "string", required: true, allowedValues: null, additionalFields: "allow", items: null },
+    { path: "status", type: "string", required: false, allowedValues: ["active"], additionalFields: "allow", items: null },
+  ];
+  const result = validateResponse({ id: 1, name: "Alice", status: "deleted" }, rules);
+  assert.equal(result.summary.total, 3);
+  assert.equal(result.summary.failed, 1);  // status not in allowed
+  assert.equal(result.summary.passed, 2);
+  assert.equal(result.summary.warnings, 0);
+});
+
+test("validateResponse: nested field failures count distinct rules and issues", () => {
+  const rules = [
+    { path: "user", type: "object", additionalFields: "allow" },
+    { path: "user.id", type: "number", required: true },
+    { path: "user.email", type: "string", required: true },
+  ];
+  const result = validateResponse({ user: { id: "bad", email: 42 } }, rules);
+  assert.equal(result.summary.failed, 2);
+  assert.equal(result.summary.errors, 2);
+  assert.deepEqual(result.issues.map((issue) => issue.path), ["user.id", "user.email"]);
+});
+
+// ── server routes for validation (integration) ──────────────────────────────
+
+import { createApp } from "./server.js";
+
+async function withApp(run) {
+  const app = createApp({ databaseConnected: () => false, performLiveRequest: async () => ({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: "{}", size: 2, elapsed: 0 }) });
+  const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+  try { await run(`http://127.0.0.1:${server.address().port}`); } finally { await new Promise((r) => server.close(r)); }
+}
+
+test("POST /api/validate with no rules → passes", async () => {
+  await withApp(async (base) => {
+    const res = await fetch(`${base}/api/validate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ response: { id: 1 }, rules: [] }) });
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, true);
+  });
+});
+
+test("POST /api/validate detects type mismatch", async () => {
+  await withApp(async (base) => {
+    const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+    const res = await fetch(`${base}/api/validate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ response: { id: "not-number" }, rules }) });
+    const data = await res.json();
+    assert.equal(data.passed, false);
+    assert.ok(data.issues.some((i) => i.rule === "type"));
+  });
+});
+
+test("POST /api/validate requires response field", async () => {
+  await withApp(async (base) => {
+    const res = await fetch(`${base}/api/validate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rules: [] }) });
+    assert.equal(res.status, 400);
+  });
+});
+
+test("POST /api/generate-schema produces rules from sample", async () => {
+  await withApp(async (base) => {
+    const sample = { id: 1, name: "Alice", active: true };
+    const res = await fetch(`${base}/api/generate-schema`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sample }) });
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.ok(Array.isArray(data.rules));
+    const paths = data.rules.map((r) => r.path);
+    assert.ok(paths.includes("id"));
+    assert.ok(paths.includes("name"));
+    assert.ok(paths.includes("active"));
+  });
+});
+
+test("POST /api/generate-schema requires sample", async () => {
+  await withApp(async (base) => {
+    const res = await fetch(`${base}/api/generate-schema`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+    assert.equal(res.status, 400);
+  });
+});
