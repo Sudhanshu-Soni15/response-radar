@@ -1,4 +1,7 @@
-import { Sidebar } from "../components/navigation/Sidebar";
+import { useState } from "react";
+import { MobileNavigation } from "../components/navigation/MobileNavigation";
+import { PrimaryNavigation } from "../components/navigation/PrimaryNavigation";
+import { TopBrandBar } from "../components/navigation/TopBrandBar";
 import { HelpModal } from "../components/ui/Modal";
 
 export function AppShell({
@@ -11,18 +14,39 @@ export function AppShell({
   onCloseHelp,
   children,
 }) {
+  const [mobileOpen, setMobileOpen] = useState(false);
+
+  const handleSelectPage = (nextPage) => {
+    setPage(nextPage);
+    setMobileOpen(false);
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 lg:flex">
-      <Sidebar
-        page={page}
-        setPage={setPage}
-        connection={connection}
-        database={database}
-        onHelp={onOpenHelp}
-      />
-      <main className="min-w-0 flex-1 px-4 py-7 sm:px-7 lg:ml-60 lg:px-12 lg:py-11">
+    <div className="flex min-h-screen flex-col bg-[var(--rr-signal-paper)] text-[var(--rr-graphite)]">
+      <header className="sticky top-0 z-40">
+        <TopBrandBar
+          connection={connection}
+          database={database}
+          mobileOpen={mobileOpen}
+          onToggleMobile={() => setMobileOpen((open) => !open)}
+          onSelectPage={handleSelectPage}
+          onHelp={onOpenHelp}
+        />
+        <PrimaryNavigation page={page} onSelectPage={handleSelectPage} />
+        <MobileNavigation
+          page={page}
+          onSelectPage={handleSelectPage}
+          mobileOpen={mobileOpen}
+          onClose={() => setMobileOpen(false)}
+          connection={connection}
+          database={database}
+        />
+      </header>
+
+      <main className="mx-auto w-full max-w-[1400px] min-w-0 flex-1 px-4 py-7 sm:px-6 lg:px-8 lg:py-9">
         {children}
       </main>
+
       {helpOpen && <HelpModal onClose={onCloseHelp} />}
     </div>
   );
