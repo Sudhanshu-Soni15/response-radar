@@ -14,6 +14,7 @@ import {
   getAtPath,
   validateResponse,
   jsonType,
+  validateRules,
 } from "./contract-validator.js";
 
 // ── jsonType ─────────────────────────────────────────────────────────────────
@@ -416,5 +417,431 @@ test("POST /api/generate-schema requires sample", async () => {
   await withApp(async (base) => {
     const res = await fetch(`${base}/api/generate-schema`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
     assert.equal(res.status, 400);
+  });
+});
+
+// ── validateRules ─────────────────────────────────────────────────────────────
+
+test("validateRules: null rules are valid (no rules configured)", () => {
+  const result = validateRules(null);
+  assert.equal(result.valid, true);
+  assert.equal(result.errors.length, 0);
+});
+
+test("validateRules: undefined rules are valid (no rules configured)", () => {
+  const result = validateRules(undefined);
+  assert.equal(result.valid, true);
+  assert.equal(result.errors.length, 0);
+});
+
+test("validateRules: empty array is valid", () => {
+  const result = validateRules([]);
+  assert.equal(result.valid, true);
+  assert.equal(result.errors.length, 0);
+});
+
+test("validateRules: non-array rules value is invalid", () => {
+  const result = validateRules("not-an-array");
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("must be an array")));
+});
+
+test("validateRules: null rule entry is rejected", () => {
+  const result = validateRules([null]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("index 0") && e.includes("null")));
+});
+
+test("validateRules: rule missing path property is rejected", () => {
+  const result = validateRules([{ type: "string" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("path")));
+});
+
+test("validateRules: rule with non-string path is rejected", () => {
+  const result = validateRules([{ path: 42, type: "string" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("path") && e.includes("string")));
+});
+
+test("validateRules: rule with empty-string path is accepted (root object target)", () => {
+  // path="" targets the root response object — this is a valid, used convention.
+  const result = validateRules([{ path: "", type: "object" }]);
+  assert.equal(result.valid, true);
+});
+
+test("validateRules: rule with whitespace-only path is rejected", () => {
+  const result = validateRules([{ path: "   ", type: "string" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("whitespace")));
+});
+
+test("validateRules: rule missing type property is rejected", () => {
+  const result = validateRules([{ path: "id" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("type")));
+});
+
+test("validateRules: rule with invalid type string is rejected", () => {
+  const result = validateRules([{ path: "id", type: "integer" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("integer") && e.includes("not valid")));
+});
+
+test("validateRules: rule with non-string type is rejected", () => {
+  const result = validateRules([{ path: "id", type: 42 }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("type") && e.includes("string")));
+});
+
+test("validateRules: all valid rule types are accepted", () => {
+  const validTypes = ["string", "number", "boolean", "object", "array", "null", "any"];
+  for (const type of validTypes) {
+    const result = validateRules([{ path: "field", type }]);
+    assert.equal(result.valid, true, `Expected type "${type}" to be valid`);
+  }
+});
+
+test("validateRules: rule with invalid allowedValues type is rejected", () => {
+  const result = validateRules([{ path: "status", type: "string", allowedValues: "active" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("allowedValues")));
+});
+
+test("validateRules: rule with null allowedValues is accepted", () => {
+  const result = validateRules([{ path: "status", type: "string", allowedValues: null }]);
+  assert.equal(result.valid, true);
+});
+
+test("validateRules: rule with invalid additionalFields value is rejected", () => {
+  const result = validateRules([{ path: "", type: "object", additionalFields: "ignore" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("additionalFields") && e.includes("ignore")));
+});
+
+test("validateRules: rule with valid additionalFields values are accepted", () => {
+  for (const af of ["allow", "warn", "error"]) {
+    const result = validateRules([{ path: "", type: "object", additionalFields: af }]);
+    assert.equal(result.valid, true, `Expected additionalFields "${af}" to be valid`);
+  }
+});
+
+test("validateRules: rule with non-object items is rejected", () => {
+  const result = validateRules([{ path: "arr", type: "array", items: "number" }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("items")));
+});
+
+test("validateRules: rule with invalid items.type is rejected", () => {
+  const result = validateRules([{ path: "arr", type: "array", items: { type: "integer" } }]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("items.type") && e.includes("integer")));
+});
+
+test("validateRules: rule with null items is accepted", () => {
+  const result = validateRules([{ path: "arr", type: "array", items: null }]);
+  assert.equal(result.valid, true);
+});
+
+test("validateRules: fully valid rule set is accepted", () => {
+  const rules = [
+    { path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+    { path: "tags", type: "array", required: false, allowedValues: null, additionalFields: "allow", items: { type: "string" } },
+    { path: "meta", type: "object", required: false, allowedValues: null, additionalFields: "warn", items: null },
+  ];
+  const result = validateRules(rules);
+  assert.equal(result.valid, true);
+  assert.equal(result.errors.length, 0);
+});
+
+test("validateRules: multiple malformed rules accumulate errors for all indices", () => {
+  const result = validateRules([
+    null,
+    { type: "string" },
+    { path: "field", type: "badtype" },
+  ]);
+  assert.equal(result.valid, false);
+  assert.ok(result.errors.some((e) => e.includes("index 0")));
+  assert.ok(result.errors.some((e) => e.includes("index 1") && e.includes("path")));
+  assert.ok(result.errors.some((e) => e.includes("index 2") && e.includes("badtype")));
+});
+
+// ── API-level rule validation (POST /api/contracts) ───────────────────────────
+
+function makeContractStore(initial = []) {
+  const store = [...initial];
+  return {
+    find: () => ({ sort: () => ({ limit: () => ({ lean: () => Promise.resolve([...store]) }) }) }),
+    create: (data) => {
+      const doc = { _id: `c-${Math.random().toString(36).slice(2)}`, ...data };
+      store.push(doc);
+      return Promise.resolve(doc);
+    },
+    findById: (id) => ({ lean: () => Promise.resolve(store.find((c) => String(c._id) === String(id)) ?? null) }),
+    findByIdAndUpdate: (id, update) => {
+      const i = store.findIndex((c) => String(c._id) === String(id));
+      if (i === -1) return { lean: () => Promise.resolve(null) };
+      store[i] = { ...store[i], ...update };
+      return { lean: () => Promise.resolve(store[i]) };
+    },
+    findByIdAndDelete: (id) => {
+      const i = store.findIndex((c) => String(c._id) === String(id));
+      if (i === -1) return Promise.resolve(null);
+      return Promise.resolve(store.splice(i, 1)[0]);
+    },
+  };
+}
+
+async function withContractApp(contracts, run) {
+  const app = createApp({
+    databaseConnected: () => true,
+    contractModel: makeContractStore(contracts),
+    performLiveRequest: async () => ({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: "{}", size: 2, elapsed: 0 }),
+  });
+  const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
+  try { await run(`http://127.0.0.1:${server.address().port}`); } finally { await new Promise((r) => server.close(r)); }
+}
+
+test("POST /api/contracts rejects malformed validationRules (null entry)", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/contracts`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "API", url: "https://example.com/api", baseline: {}, validationRules: [null] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.ok(data.error.includes("validationRules") || data.error.includes("null"));
+  });
+});
+
+test("POST /api/contracts rejects rules missing path", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/contracts`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "API", url: "https://example.com/api", baseline: {}, validationRules: [{ type: "string" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.ok(data.error.toLowerCase().includes("path") || data.error.includes("validationRules"));
+  });
+});
+
+test("POST /api/contracts rejects rules with invalid type", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/contracts`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "API", url: "https://example.com/api", baseline: {}, validationRules: [{ path: "id", type: "integer" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.ok(data.error.includes("integer") || data.error.includes("validationRules"));
+  });
+});
+
+test("POST /api/contracts accepts null validationRules", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/contracts`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "API", url: "https://example.com/api", baseline: {}, validationRules: null }),
+    });
+    assert.equal(res.status, 201);
+  });
+});
+
+test("POST /api/contracts accepts well-formed validationRules", async () => {
+  await withContractApp([], async (base) => {
+    const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+    const res = await fetch(`${base}/api/contracts`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "API", url: "https://example.com/api", baseline: {}, validationRules: rules }),
+    });
+    assert.equal(res.status, 201);
+  });
+});
+
+test("PUT /api/contracts/:id rejects malformed validationRules", async () => {
+  const store = [{ _id: "c1", name: "API", url: "https://example.com", baseline: {}, validationRules: null }];
+  await withContractApp(store, async (base) => {
+    const res = await fetch(`${base}/api/contracts/c1`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ validationRules: [{ path: 123, type: "string" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.ok(data.error.includes("validationRules") || data.error.toLowerCase().includes("path"));
+  });
+});
+
+test("PUT /api/contracts/:id accepts well-formed validationRules update", async () => {
+  const store = [{ _id: "c1", name: "API", url: "https://example.com", baseline: {}, validationRules: null }];
+  await withContractApp(store, async (base) => {
+    const rules = [{ path: "id", type: "number", required: false, allowedValues: null, additionalFields: "allow", items: null }];
+    const res = await fetch(`${base}/api/contracts/c1`, {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ validationRules: rules }),
+    });
+    assert.equal(res.status, 200);
+  });
+});
+
+// ── POST /api/validate — rule validation guard ────────────────────────────────
+
+test("POST /api/validate rejects malformed rules (null entry) → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [null] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(typeof data.error === "string" && data.error.length > 0);
+  });
+});
+
+test("POST /api/validate rejects rules missing path → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [{ type: "number" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(data.error.toLowerCase().includes("path"));
+  });
+});
+
+test("POST /api/validate rejects rules with missing type → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [{ path: "id" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(data.error.toLowerCase().includes("type"));
+  });
+});
+
+test("POST /api/validate rejects rules with invalid type value → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [{ path: "id", type: "integer" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(data.error.includes("integer") || data.error.toLowerCase().includes("type"));
+  });
+});
+
+test("POST /api/validate rejects whitespace-only path → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [{ path: "   ", type: "number" }] }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(data.error.toLowerCase().includes("whitespace") || data.error.toLowerCase().includes("path"));
+  });
+});
+
+test("POST /api/validate rejects string rules → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: "not-an-array" }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(typeof data.error === "string" && data.error.length > 0);
+  });
+});
+
+test("POST /api/validate rejects plain-object rules → 400", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: { path: "id", type: "number" } }),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.success, false);
+    assert.ok(typeof data.error === "string" && data.error.length > 0);
+  });
+});
+
+test("POST /api/validate accepts null rules → 200 (no-rules case)", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: null }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, true);
+  });
+});
+
+test("POST /api/validate accepts undefined rules (omitted) → 200 (no-rules case)", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 } }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, true);
+  });
+});
+
+test("POST /api/validate accepts empty array rules → 200 (no-rules case)", async () => {
+  await withContractApp([], async (base) => {
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 1 }, rules: [] }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, true);
+  });
+});
+
+test("POST /api/validate with valid rules executes and returns result → 200", async () => {
+  await withContractApp([], async (base) => {
+    const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 42 }, rules }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, true);
+    assert.equal(data.issues.length, 0);
+  });
+});
+
+test("POST /api/validate with valid rules detects a failure → 200 with passed:false", async () => {
+  await withContractApp([], async (base) => {
+    const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
+    const res = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: "not-a-number" }, rules }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.success, true);
+    assert.equal(data.passed, false);
+    assert.ok(data.issues.length > 0);
   });
 });

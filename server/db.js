@@ -48,33 +48,153 @@ const suiteRunSchema = new mongoose.Schema({
 }, { timestamps: true, versionKey: false });
 export const SuiteRun = mongoose.models.SuiteRun || mongoose.model("SuiteRun", suiteRunSchema);
 
-export const isDatabaseConfigured = () => Boolean(process.env.MONGODB_URI);
-export const isDatabaseConnected = () => mongoose.connection.readyState === 1;
+export const isDatabaseConfigured = (uri = process.env.MONGODB_URI) => Boolean(uri);
+export const isDatabaseConnected = (mongooseInstance = mongoose) => mongooseInstance.connection.readyState === 1;
 
+let retryTimer = null;
+let isConnecting = false;
+let connectionPromise = null;
+let isShuttingDown = false;
+let currentDelay = 2000;
+let currentMongooseInstance = mongoose;
+
+mongoose.connection.on("connected", () => {
+  console.log("MongoDB connection established.");
+});
 mongoose.connection.on("disconnected", () => {
   console.warn("MongoDB disconnected. ResponseRadar is continuing in local demo mode.");
 });
-mongoose.connection.on("error", () => {
-  console.warn("MongoDB connection error. ResponseRadar is continuing in local demo mode.");
+mongoose.connection.on("error", (error) => {
+  console.warn("MongoDB connection error. ResponseRadar is continuing in local demo mode.", error?.message || error);
 });
 
-export async function connectDatabase() {
-  if (!isDatabaseConfigured()) {
-    console.log("MongoDB is not configured. Running in local demo mode.");
-    return false;
-  }
-  if (isDatabaseConnected()) return true;
-  try {
-    await mongoose.connect(process.env.MONGODB_URI, { serverSelectionTimeoutMS: 5000, connectTimeoutMS: 5000 });
-    console.log("MongoDB connected.");
-    return true;
-  } catch(error) {
-    console.warn(error.message);
-    console.error("Error:", error.message);
-    return false;
+export function getRetryStatus() {
+  return {
+    isConnecting,
+    isScheduled: retryTimer !== null,
+    isShuttingDown,
+    currentDelay,
+  };
+}
+
+export function stopDatabaseRetry() {
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
 }
 
-export async function disconnectDatabase() {
-  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+export function resetConnectionState() {
+  stopDatabaseRetry();
+  isConnecting = false;
+  connectionPromise = null;
+  isShuttingDown = false;
+  currentDelay = 2000;
+  currentMongooseInstance = mongoose;
+}
+
+export async function connectDatabase(options = {}) {
+  const {
+    uri = process.env.MONGODB_URI,
+    initialDelayMs = 2000,
+    maxDelayMs = 30000,
+    factor = 2,
+    autoRetry = true,
+    serverSelectionTimeoutMS = 5000,
+    connectTimeoutMS = 5000,
+    mongooseInstance = mongoose,
+  } = options;
+
+  if (isShuttingDown) return false;
+
+  if (mongooseInstance) {
+    currentMongooseInstance = mongooseInstance;
+  }
+
+  if (!isDatabaseConfigured(uri)) {
+    console.log("MongoDB is not configured. Running in local demo mode.");
+    return false;
+  }
+
+  // Already connected?
+  if (mongooseInstance.connection.readyState === 1) {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    return true;
+  }
+
+  // If a connection attempt is already in flight, reuse its promise to prevent overlapping attempts
+  if (connectionPromise !== null) {
+    return connectionPromise;
+  }
+
+  // If a scheduled retry timer was waiting, clear it since an active connection attempt is starting
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+
+  isConnecting = true;
+  connectionPromise = (async () => {
+    try {
+      await mongooseInstance.connect(uri, {
+        serverSelectionTimeoutMS,
+        connectTimeoutMS,
+      });
+      console.log("MongoDB connected.");
+      currentDelay = initialDelayMs;
+      return true;
+    } catch (error) {
+      console.warn(`MongoDB initial connection failed: ${error.message}. ResponseRadar is continuing in degraded mode.`);
+      if (autoRetry && !isShuttingDown) {
+        const delayToUse = options.fromRetry ? currentDelay : (initialDelayMs ?? 2000);
+        scheduleRetry({
+          uri,
+          initialDelayMs,
+          maxDelayMs,
+          factor,
+          autoRetry,
+          serverSelectionTimeoutMS,
+          connectTimeoutMS,
+          mongooseInstance,
+          fromRetry: true,
+        }, delayToUse);
+      }
+      return false;
+    } finally {
+      isConnecting = false;
+      connectionPromise = null;
+    }
+  })();
+
+  return connectionPromise;
+}
+
+function scheduleRetry(options, delay) {
+  if (isShuttingDown || retryTimer !== null) return;
+  currentDelay = Math.min(delay * options.factor, options.maxDelayMs);
+
+  console.log(`Scheduling MongoDB reconnection attempt in ${delay}ms...`);
+  retryTimer = setTimeout(async () => {
+    retryTimer = null;
+    if (isShuttingDown) return;
+    await connectDatabase(options);
+  }, delay);
+}
+
+export async function disconnectDatabase(mongooseInstance = currentMongooseInstance) {
+  isShuttingDown = true;
+  stopDatabaseRetry();
+  const target = mongooseInstance || currentMongooseInstance || mongoose;
+  if (target?.connection?.readyState !== 0) {
+    try {
+      await target.disconnect();
+    } catch {
+      // Ignore disconnect errors during shutdown
+    }
+  }
+  isConnecting = false;
+  connectionPromise = null;
 }

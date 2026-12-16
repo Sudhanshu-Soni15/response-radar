@@ -19,7 +19,7 @@
  */
 
 import { compareResponses } from "./comparison.js";
-import { validateResponse } from "./contract-validator.js";
+import { validateResponse, validateRules } from "./contract-validator.js";
 
 const CONCURRENCY = 1;
 
@@ -132,22 +132,68 @@ async function runEndpoint(contract, performRequest) {
   }
 
   // ── Contract validation ───────────────────────────────────────────────────
-  const hasRules = Array.isArray(contract.validationRules) && contract.validationRules.length > 0;
+  // Three cases for validationRules:
+  //   • null / undefined / []  → no rules configured, skip validation entirely
+  //   • non-null, non-array    → stored as wrong type (string, object…) → failed
+  //   • non-empty array        → validate rule shapes, then run validateResponse
+  const rawRules = contract.validationRules;
+  const rulesAbsent = rawRules === null || rawRules === undefined ||
+    (Array.isArray(rawRules) && rawRules.length === 0);
+  const hasRules = !rulesAbsent;
   result.hasValidationRules = hasRules;
 
   if (hasRules && result.isJson) {
-    try {
-      const val = validateResponse(parsed, contract.validationRules);
-      result.validationResult = val;
-      if (!val.passed) {
+    // ── Pre-flight: reject stored rules that are structurally malformed ───────
+    // validateResponse() silently skips rules with no path string, which would
+    // allow an endpoint with only malformed rules to report passed: true.
+    // We surface those problems explicitly before calling the validator.
+    const rulesCheck = validateRules(rawRules);
+    if (!rulesCheck.valid) {
+      result.validationStatus = "failed";
+      result.validationResult = {
+        passed: false,
+        issues: rulesCheck.errors.map((msg) => ({
+          severity: "error",
+          path: "response",
+          rule: "malformed_rule",
+          expected: "a valid rule object",
+          actual: msg,
+          explanation: msg,
+        })),
+        summary: {
+          total: Array.isArray(rawRules) ? rawRules.length : 0,
+          passed: 0,
+          failed: Array.isArray(rawRules) ? rawRules.length : 0,
+          errors: rulesCheck.errors.length,
+          warnings: 0,
+        },
+      };
+    } else {
+      try {
+        const val = validateResponse(parsed, contract.validationRules);
+        result.validationResult = val;
+        if (!val.passed) {
+          result.validationStatus = "failed";
+        } else if (val.summary.warnings > 0) {
+          result.validationStatus = "warning";
+        } else {
+          result.validationStatus = "passed";
+        }
+      } catch (err) {
         result.validationStatus = "failed";
-      } else if (val.summary.warnings > 0) {
-        result.validationStatus = "warning";
-      } else {
-        result.validationStatus = "passed";
+        result.validationResult = {
+          passed: false,
+          issues: [{
+            severity: "error",
+            path: "response",
+            rule: "execution_error",
+            expected: "validation to execute without error",
+            actual: err?.message || "unknown error",
+            explanation: `Contract validation could not execute: ${err?.message || "unknown error"}`,
+          }],
+          summary: { total: 0, passed: 0, failed: 0, errors: 1, warnings: 0 },
+        };
       }
-    } catch (err) {
-      result.validationStatus = "skipped";
     }
   } else if (hasRules && !result.isJson) {
     result.validationStatus = "skipped";

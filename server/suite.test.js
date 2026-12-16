@@ -53,7 +53,8 @@ function makeRunStore() {
   const store = [];
   return {
     store,
-    find: (query) => ({ sort: () => ({ limit: () => ({ lean: () => Promise.resolve(store.filter((r) => r.suiteId === query.suiteId)) }) }) }),
+    find: (query) => ({ sort: () => ({ limit: (lim) => ({ lean: () => Promise.resolve(store.filter((r) => r.suiteId === query.suiteId).slice(0, typeof lim === "number" ? lim : undefined)) }) }) }),
+    countDocuments: (query) => Promise.resolve(store.filter((r) => !query?.suiteId || r.suiteId === query.suiteId).length),
     aggregate: (pipeline) => {
       const suiteFilter = pipeline.find((stage) => stage.$match?.suiteId)?.$match.suiteId;
       const contractFilter = pipeline.find((stage) => stage.$match?.["results.contractId"])?.$match["results.contractId"];
@@ -684,6 +685,7 @@ test("GET /api/suites/:id/runs returns run history", async () => {
     const data = await res.json();
     assert.equal(data.success, true);
     assert.ok(Array.isArray(data.runs));
+    assert.equal(data.total, 1);
   });
 });
 
@@ -833,4 +835,242 @@ test("runSuite: SSRF-blocked URL → request error, not bypass", async () => {
   const result = await runSuite(contracts, realReq);
   assert.equal(result.results[0].status, "failed");
   assert.ok(result.results[0].requestError);
+});
+
+// ── Malformed validation rules — regression tests ───────────────────────────
+
+test("runSuite: malformed rule (null entry) → failed, not passed or skipped", async () => {
+  // Previously a thrown error in validateResponse was caught and set validationStatus = "skipped",
+  // allowing the endpoint to pass. It must now be "failed".
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    // null rule entries are silently skipped by validateResponse — but if validateResponse
+    // itself throws for any reason (e.g. a future bug), the catch must still mark failed.
+    // We also test that when the validator surfaces an error result, the status is failed.
+    validationRules: [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }],
+  }];
+  // Response is missing the required "id" → validation fails
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ name: "Alice" }), size: 15, elapsed: 20 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed");
+  assert.notEqual(result.results[0].status, "passed");
+  assert.notEqual(result.results[0].status, "skipped");
+});
+
+test("runSuite: validation execution error → failed, not skipped or passed", async () => {
+  // Simulate a runtime error thrown inside the validation try block.
+  // We use a Proxy over a real array so Array.isArray passes and .length returns 1,
+  // but iteration (for..of) throws, triggering the catch block in suite-runner.
+  const rulesProxy = new Proxy([{ path: "id", type: "number", required: true }], {
+    get(target, prop, receiver) {
+      if (prop === Symbol.iterator) {
+        return function* () { throw new Error("simulated iterator error during validation"); };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: rulesProxy,
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 20 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "validation execution error must produce failed, not skipped");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "execution_error"), "should report execution_error issue");
+  assert.equal(result.results[0].status, "failed", "overall status must be failed when validation cannot execute");
+});
+
+test("runSuite: suite cannot report PASSED when configured validation fails to execute", async () => {
+  // Regression test: ensure the false-PASSED bug is fixed.
+  // A contract with rules that cause a runtime error must NOT yield status = "passed".
+  const rulesProxy = new Proxy([{ path: "id", type: "number", required: true }], {
+    get(target, prop, receiver) {
+      if (prop === Symbol.iterator) {
+        return function* () { throw new Error("simulated error"); };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const contracts = [{
+    id: "c1", name: "My API", url: "https://x.com/api", baseline: null,
+    validationRules: rulesProxy,
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: "{}", size: 2, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+
+  // The suite must NOT report PASSED when validation could not run
+  assert.notEqual(result.results[0].status, "passed", "endpoint must not be PASSED when validation execution fails");
+  assert.notEqual(result.results[0].status, "skipped", "endpoint must not be SKIPPED when validation was configured but failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.equal(result.overallStatus, "failed");
+});
+
+// ── Previously saved malformed rules (Task 1.1) ──────────────────────────────
+
+test("runSuite: stored rule with missing path → failed, not passed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [{ type: "number", required: true }],  // no "path" property
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "missing path must produce failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "malformed_rule"), "should report malformed_rule issue");
+});
+
+test("runSuite: stored rule with empty-string path → passes (root object target)", async () => {
+  // path="" is the conventional root-object path and must remain valid.
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [{ path: "", type: "object", required: false, allowedValues: null, additionalFields: "allow", items: null }],
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "passed", "empty-string path (root) must be valid");
+  assert.equal(result.results[0].status, "passed");
+});
+
+test("runSuite: stored rule with whitespace-only path → failed, not passed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [{ path: "   ", type: "string" }],  // whitespace only — invalid
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "whitespace-only path must produce failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "malformed_rule"));
+});
+
+test("runSuite: stored rule with missing type → failed, not passed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [{ path: "id", required: true }],  // no "type" property
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "missing type must produce failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "malformed_rule"));
+});
+
+test("runSuite: stored rule with invalid type string → failed, not passed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [{ path: "id", type: "integer" }],  // "integer" is not a valid type
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "invalid type must produce failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "malformed_rule"));
+});
+
+test("runSuite: stored null rule entry → failed, not passed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [null],  // null entry previously silently skipped
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "failed", "null rule entry must produce failed");
+  assert.equal(result.results[0].status, "failed");
+  assert.ok(result.results[0].validationResult?.issues?.some((i) => i.rule === "malformed_rule"));
+});
+
+test("runSuite: valid stored rules still execute successfully", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [
+      { path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+      { path: "name", type: "string", required: false, allowedValues: null, additionalFields: "allow", items: null },
+    ],
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 42, name: "Alice" }), size: 20, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.equal(result.results[0].validationStatus, "passed", "valid rules must still pass");
+  assert.equal(result.results[0].status, "passed");
+});
+
+test("runSuite: malformed stored rules cannot produce overall PASSED result", async () => {
+  // Regression: a mix of malformed rules that would all be silently skipped by
+  // validateResponse must not allow the endpoint to pass.
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: [
+      { type: "number" },     // missing path
+      { path: "name" },       // missing type
+      null,                   // null entry
+    ],
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1, name: "Alice" }), size: 20, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  assert.notEqual(result.results[0].status, "passed", "must not be PASSED when all configured rules are malformed");
+  assert.notEqual(result.results[0].status, "skipped", "must not be SKIPPED when rules were configured");
+  assert.equal(result.results[0].status, "failed");
+  assert.equal(result.overallStatus, "failed");
+});
+
+// ── Non-array validationRules in previously saved contracts ─────────────────
+
+test("runSuite: stored string validationRules → validation failed, overall failed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: "invalid-string-rules",
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  const ep = result.results[0];
+  assert.equal(ep.hasValidationRules, true);
+  assert.equal(ep.validationStatus, "failed");
+  assert.equal(ep.status, "failed");
+  assert.ok(ep.validationResult?.issues?.some((i) => i.rule === "malformed_rule" && i.actual.includes("must be an array")));
+  assert.equal(result.overallStatus, "failed");
+});
+
+test("runSuite: stored plain object validationRules → validation failed, overall failed", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: null,
+    validationRules: { path: "id", type: "number" },
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  const ep = result.results[0];
+  assert.equal(ep.hasValidationRules, true);
+  assert.equal(ep.validationStatus, "failed");
+  assert.equal(ep.status, "failed");
+  assert.ok(ep.validationResult?.issues?.some((i) => i.rule === "malformed_rule" && i.actual.includes("must be an array")));
+  assert.equal(result.overallStatus, "failed");
+});
+
+test("runSuite: stored empty array validationRules → no rules configured (skipped)", async () => {
+  const contracts = [{
+    id: "c1", name: "API", url: "https://x.com/api", baseline: { id: 1 },
+    validationRules: [],
+  }];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  const ep = result.results[0];
+  assert.equal(ep.hasValidationRules, false);
+  assert.equal(ep.validationStatus, "skipped");
+  assert.equal(ep.structuralStatus, "passed");
+  assert.equal(ep.status, "passed");
+});
+
+test("runSuite: stored null and undefined validationRules → no rules configured (skipped)", async () => {
+  const contracts = [
+    { id: "c1", name: "API 1", url: "https://x.com/api", baseline: { id: 1 }, validationRules: null },
+    { id: "c2", name: "API 2", url: "https://x.com/api", baseline: { id: 1 }, validationRules: undefined },
+  ];
+  const mockReq = () => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: JSON.stringify({ id: 1 }), size: 10, elapsed: 10 });
+  const result = await runSuite(contracts, mockReq);
+  for (const ep of result.results) {
+    assert.equal(ep.hasValidationRules, false);
+    assert.equal(ep.validationStatus, "skipped");
+    assert.equal(ep.structuralStatus, "passed");
+    assert.equal(ep.status, "passed");
+  }
 });

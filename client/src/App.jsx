@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 const API_URL = "http://localhost:5000";
 const HISTORY_KEY = "responseradar.comparisons.v1";
@@ -50,85 +50,6 @@ function safeHistory() {
     return [];
   }
 }
-function localCompare(baseline, latest) {
-  const changes = [];
-  const type = (value) =>
-    value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
-  const walk = (before, after, path = "response") => {
-    const beforeType = type(before);
-    const afterType = type(after);
-    if (beforeType !== afterType) {
-      changes.push({
-        path,
-        previousValue: before,
-        newValue: after,
-        kind: "type_changed",
-        severity: "breaking",
-        message: `${beforeType} to ${afterType}`,
-      });
-      return;
-    }
-    if (beforeType === "object") {
-      for (const key of new Set([
-        ...Object.keys(before),
-        ...Object.keys(after),
-      ])) {
-        const next = path === "response" ? key : `${path}.${key}`;
-        if (!(key in before))
-          changes.push({
-            path: next,
-            previousValue: undefined,
-            newValue: after[key],
-            kind: "added",
-            severity: "non-breaking",
-            message: "Field added",
-          });
-        else if (!(key in after))
-          changes.push({
-            path: next,
-            previousValue: before[key],
-            newValue: undefined,
-            kind: "removed",
-            severity: "breaking",
-            message: "Field removed",
-          });
-        else walk(before[key], after[key], next);
-      }
-    } else if (beforeType === "array") {
-      const shared = Math.min(before.length, after.length);
-      for (let i = 0; i < shared; i += 1)
-        walk(before[i], after[i], `${path}[${i}]`);
-      for (let i = shared; i < before.length; i += 1)
-        changes.push({
-          path: `${path}[${i}]`,
-          previousValue: before[i],
-          newValue: undefined,
-          kind: "removed",
-          severity: "breaking",
-          message: "Array item removed",
-        });
-      for (let i = shared; i < after.length; i += 1)
-        changes.push({
-          path: `${path}[${i}]`,
-          previousValue: undefined,
-          newValue: after[i],
-          kind: "added",
-          severity: "non-breaking",
-          message: "Array item added",
-        });
-    }
-  };
-  walk(baseline, latest);
-  return {
-    changes,
-    summary: {
-      breaking: changes.filter((item) => item.severity === "breaking").length,
-      added: changes.filter((item) => item.kind === "added").length,
-      unchanged: changes.length === 0,
-    },
-  };
-}
-
 function App() {
   const [page, setPage] = useState("Dashboard");
   const [baseline, setBaseline] = useState(pretty(baselineDemo));
@@ -261,11 +182,9 @@ function App() {
   const compare = async () => {
     setLoading(true);
     setError("");
-    let baselineJson;
-    let latestJson;
     try {
-      baselineJson = JSON.parse(baseline);
-      latestJson = JSON.parse(latest);
+      JSON.parse(baseline);
+      JSON.parse(latest);
     } catch (parseError) {
       setResult(null);
       setError(`Invalid JSON: ${parseError.message}`);
@@ -298,16 +217,16 @@ function App() {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
-      setResult(data);
-      addLocal(data, "API comparison");
+      const comparisonResult = { changes: data.changes, summary: data.summary };
+      setResult(comparisonResult);
+      addLocal(comparisonResult, "API comparison");
       setCompareSource("Saved locally — Atlas unavailable");
-    } catch {
-      const fallback = localCompare(baselineJson, latestJson);
-      setResult(fallback);
-      addLocal(fallback, "Local fallback");
-      setCompareSource("Saved locally — backend unavailable");
+    } catch (err) {
+      setResult(null);
       setError(
-        "The backend was unavailable, so this structural comparison was calculated locally.",
+        err instanceof TypeError
+          ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
+          : err.message || "Comparison failed.",
       );
     } finally {
       setLoading(false);
@@ -920,7 +839,23 @@ function Modal({ title, children, onClose }) {
     </div>
   );
 }
+function normalizeUrl(value) {
+  if (!value || typeof value !== "string") return "";
+  const trimmed = value.trim();
+  try {
+    const parsed = new URL(trimmed);
+    let href = parsed.href;
+    if (href.endsWith("/") && parsed.pathname.length > 1) {
+      href = href.slice(0, -1);
+    }
+    return href;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
 function LiveAPI({ database, setStorage, setHistory }) {
+  const inFlightController = useRef(null);
   const liveRequestSequence = useRef(0);
   const [url, setLiveUrl] = useState(
     "https://jsonplaceholder.typicode.com/users/1",
@@ -953,6 +888,14 @@ function LiveAPI({ database, setStorage, setHistory }) {
   const [rulesSaved, setRulesSaved] = useState(false);
   const [localRules, setLocalRules] = useState(null);
 
+  useEffect(() => {
+    return () => {
+      if (inFlightController.current) {
+        inFlightController.current.abort();
+        inFlightController.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (database !== "Database Connected") return;
@@ -977,8 +920,60 @@ function LiveAPI({ database, setStorage, setHistory }) {
     setValidationError("");
   };
 
+  const handleUrlChange = (newUrl) => {
+    setLiveUrl(newUrl);
+
+    if (inFlightController.current) {
+      inFlightController.current.abort();
+      inFlightController.current = null;
+    }
+    ++liveRequestSequence.current;
+    setLoading(false);
+
+    setResp(null);
+    setComparison(null);
+    setValidationResult(null);
+    setValidationError("");
+    setLiveError("");
+
+    const matchingContract = contracts.find(
+      (c) => normalizeUrl(c.url) === normalizeUrl(newUrl),
+    );
+    if (matchingContract) {
+      setEndpointName(matchingContract.name);
+      setLiveBaseline({
+        name: matchingContract.name,
+        url: matchingContract.url,
+        body: matchingContract.baseline,
+        status: matchingContract.baselineStatus,
+        savedAt: matchingContract.updatedAt || matchingContract.savedAt,
+        id: matchingContract.id,
+        contractId: matchingContract.id?.startsWith("local-") ? null : matchingContract.id,
+        storage: matchingContract.id?.startsWith("local-")
+          ? "Local"
+          : database === "Database Connected"
+            ? "MongoDB Atlas"
+            : "Local",
+        isJson: true,
+      });
+      loadValidationRulesFromContract(matchingContract);
+    } else {
+      setLocalRules(null);
+      setRulesSaved(false);
+    }
+  };
+
   const send = async () => {
-    if (!url.trim()) { setLiveError("Enter a URL to test."); return; }
+    const requestUrl = url.trim();
+    if (!requestUrl) { setLiveError("Enter a URL to test."); return; }
+    const requestEndpointName = endpointName.trim();
+
+    if (inFlightController.current) {
+      inFlightController.current.abort();
+    }
+    const controller = new AbortController();
+    inFlightController.current = controller;
+
     const requestSequence = ++liveRequestSequence.current;
     setLoading(true); setLiveError(""); setResp(null); setComparison(null);
     setValidationResult(null); setValidationError("");
@@ -986,7 +981,8 @@ function LiveAPI({ database, setStorage, setHistory }) {
       const r = await fetch(`${API_URL}/api/live-request`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim() }),
+        body: JSON.stringify({ url: requestUrl }),
+        signal: controller.signal,
       });
       const d = await r.json();
       if (requestSequence !== liveRequestSequence.current) return;
@@ -1001,47 +997,60 @@ function LiveAPI({ database, setStorage, setHistory }) {
         parsed = null;
         isJson = false;
       }
-      setResp({ ...d, parsed, isJson });
+      setResp({
+        ...d,
+        parsed,
+        isJson,
+        url: requestUrl,
+        endpointName: requestEndpointName,
+      });
     } catch (e) {
-      if (requestSequence !== liveRequestSequence.current) return;
+      if (e.name === "AbortError" || requestSequence !== liveRequestSequence.current) {
+        return;
+      }
       setLiveError(
         e instanceof TypeError
           ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
           : e.message || "Request failed.",
       );
     } finally {
-      if (requestSequence === liveRequestSequence.current) setLoading(false);
+      if (requestSequence === liveRequestSequence.current) {
+        setLoading(false);
+        inFlightController.current = null;
+      }
     }
   };
 
+  const sameSelectedUrl = Boolean(
+    liveBaseline?.url &&
+    resp?.url &&
+    normalizeUrl(liveBaseline.url) === normalizeUrl(resp.url),
+  );
+
   const saveAsBaseline = async () => {
-    if (!resp) return;
+    if (!resp || !resp.url) return;
     setSaving(true);
     setLiveError("");
-    const label = endpointName.trim() || url.trim();
+    const responseUrl = resp.url.trim();
+    const responseName = resp.endpointName || endpointName.trim() || responseUrl;
     const entry = {
-      name: label,
-      url: url.trim(),
+      name: responseName,
+      url: responseUrl,
       body: resp.isJson ? resp.parsed : resp.body,
       status: resp.status,
       savedAt: new Date().toISOString(),
       isJson: resp.isJson,
     };
-    const normalizeUrl = (value) => {
-      try {
-        return new URL(value).href;
-      } catch {
-        return value.trim();
-      }
-    };
-    const sameSelectedUrl = liveBaseline?.url &&
-      normalizeUrl(liveBaseline.url) === normalizeUrl(entry.url);
+    const isSameUrl = Boolean(
+      liveBaseline?.url &&
+      normalizeUrl(liveBaseline.url) === normalizeUrl(responseUrl),
+    );
 
     try {
       if (database === "Database Connected") {
         // A selected contract only represents this endpoint while its URL still
         // matches. Editing the URL creates a separate contract instead.
-        const contractId = sameSelectedUrl ? liveBaseline?.contractId : null;
+        const contractId = isSameUrl ? liveBaseline?.contractId : null;
         const method = contractId ? "PUT" : "POST";
         const ep = contractId
           ? `${API_URL}/api/contracts/${contractId}`
@@ -1082,7 +1091,7 @@ function LiveAPI({ database, setStorage, setHistory }) {
         }
       } else {
         entry.storage = "Local";
-        const localId = sameSelectedUrl ? liveBaseline?.id : null;
+        const localId = isSameUrl ? liveBaseline?.id : null;
         const saved = {
           id: localId || `local-${Date.now()}`,
           ...entry,
@@ -1103,73 +1112,113 @@ function LiveAPI({ database, setStorage, setHistory }) {
 
   const compareWithBaseline = async () => {
     if (!liveBaseline?.isJson || !resp?.isJson) return;
-    const result = localCompare(liveBaseline.body, resp.parsed);
-    setComparison(result);
-    const record = {
-      id: `live-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      name: `Live API: ${endpointName || liveBaseline.name}`,
+    if (normalizeUrl(liveBaseline.url) !== normalizeUrl(resp.url)) {
+      setLiveError("Cannot compare: selected baseline belongs to a different URL than the response.");
+      return;
+    }
+    setLiveError("");
+    const recordName = `Live API: ${resp.endpointName || endpointName.trim() || liveBaseline.name}`;
+    const payload = {
+      name: recordName,
+      source: "Live API comparison",
       baseline: liveBaseline.body,
       latest: resp.parsed,
-      result,
-      source: "Live API comparison",
-      timestamp: new Date().toISOString(),
+      validationRules: localRules || undefined,
     };
+
     if (database === "Database Connected") {
       try {
         const r = await fetch(`${API_URL}/api/comparisons`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: record.name,
-            source: record.source,
-            baseline: liveBaseline.body,
-            latest: resp.parsed,
-          }),
+          body: JSON.stringify(payload),
         });
         const d = await r.json();
-        if (d.success) {
-          setHistory((items) => [d.comparison, ...items]);
-          if (liveBaseline.contractId)
-            fetch(`${API_URL}/api/contracts/${liveBaseline.contractId}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ lastComparisonResult: result }),
-            }).catch(() => {
-              setLiveError(
-                "Comparison saved, but contract metadata could not be updated.",
-              );
-            });
-          return;
+        if (!r.ok || !d.success || !d.comparison?.result) {
+          setComparison(null);
+          throw new Error(d.error || "Comparison failed.");
         }
-      } catch {
-        console.warn("Atlas comparison save failed; using local history.");
+        const backendResult = d.comparison.result;
+        setComparison(backendResult);
+        setHistory((items) => [d.comparison, ...items]);
+        if (liveBaseline.contractId) {
+          fetch(`${API_URL}/api/contracts/${liveBaseline.contractId}`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lastComparisonResult: backendResult }),
+          }).catch(() => {
+            setLiveError(
+              "Comparison saved, but contract metadata could not be updated.",
+            );
+          });
+        }
+        return;
+      } catch (err) {
+        setComparison(null);
+        setLiveError(
+          err instanceof TypeError
+            ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
+            : err.message || "Comparison failed.",
+        );
+        return;
       }
     }
-    setStorage("localStorage fallback");
-    setHistory((items) => [record, ...items].slice(0, 50));
+
+    try {
+      const r = await fetch(`${API_URL}/api/compare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      if (!r.ok || !d.success) {
+        setComparison(null);
+        throw new Error(d.error || "Comparison failed.");
+      }
+      const backendResult = { changes: d.changes, summary: d.summary };
+      setComparison(backendResult);
+      const record = {
+        id: `live-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        name: recordName,
+        baseline: liveBaseline.body,
+        latest: resp.parsed,
+        result: backendResult,
+        source: "Live API comparison",
+        timestamp: new Date().toISOString(),
+      };
+      setStorage("localStorage fallback");
+      setHistory((items) => [record, ...items].slice(0, 50));
+      if (liveBaseline.contractId) {
+        fetch(`${API_URL}/api/contracts/${liveBaseline.contractId}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lastComparisonResult: backendResult }),
+        }).catch(() => {});
+      }
+    } catch (err) {
+      setComparison(null);
+      setLiveError(
+        err instanceof TypeError
+          ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
+          : err.message || "Comparison failed.",
+      );
+    }
   };
 
   const loadContract = (c) => {
+    if (inFlightController.current) {
+      inFlightController.current.abort();
+      inFlightController.current = null;
+    }
+    ++liveRequestSequence.current;
+    setLoading(false);
+
     setLiveUrl(c.url);
     setEndpointName(c.name);
     setLiveBaseline({ name: c.name, url: c.url, body: c.baseline, status: c.baselineStatus, savedAt: c.updatedAt || c.savedAt, id: c.id, contractId: c.id?.startsWith("local-") ? null : c.id, storage: c.id?.startsWith("local-") ? "Local" : database === "Database Connected" ? "MongoDB Atlas" : "Local", isJson: true });
     setResp(null); setComparison(null); setLiveError("");
     loadValidationRulesFromContract(c);
   };
-
-  // const deleteContract = async (c) => {
-  //   if (database === "Database Connected") {
-  //     try {
-  //       await fetch(`${API_URL}/api/contracts/${c.id}`, { method: "DELETE" });
-  //     } catch {}
-  //   } else
-  //     localStorage.setItem(
-  //       CONTRACTS_KEY,
-  //       JSON.stringify(contracts.filter((x) => x.id !== c.id)),
-  //     );
-  //   setContracts((items) => items.filter((x) => x.id !== c.id));
-  //   if (liveBaseline?.contractId === c.id) setLiveBaseline(null);
-  // };
 
   const deleteContract = async (c) => {
     if (database === "Database Connected") {
@@ -1193,8 +1242,10 @@ function LiveAPI({ database, setStorage, setHistory }) {
 
     setContracts((items) => items.filter((x) => x.id !== c.id));
 
-    if (liveBaseline?.contractId === c.id) {
+    if (liveBaseline?.contractId === c.id || liveBaseline?.id === c.id) {
       setLiveBaseline(null);
+      setLocalRules(null);
+      setRulesSaved(false);
     }
   };
 
@@ -1233,7 +1284,7 @@ function LiveAPI({ database, setStorage, setHistory }) {
   };
 
   const saveRulesToContract = async () => {
-    if (!localRules || !liveBaseline?.contractId) return;
+    if (!localRules || !liveBaseline?.contractId || !sameSelectedUrl) return;
     setSavingRules(true);
     try {
       const r = await fetch(`${API_URL}/api/contracts/${liveBaseline.contractId}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ validationRules: localRules }) });
@@ -1310,7 +1361,7 @@ function LiveAPI({ database, setStorage, setHistory }) {
             <input
               type="url"
               value={url}
-              onChange={(e) => setLiveUrl(e.target.value)}
+              onChange={(e) => handleUrlChange(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && send()}
               placeholder="https://api.example.com/endpoint"
               className="block w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 font-mono text-sm text-slate-700 outline-none transition focus:border-teal-400"
@@ -1336,7 +1387,14 @@ function LiveAPI({ database, setStorage, setHistory }) {
         <Card className="mt-6 overflow-hidden">
           <div className="border-b border-slate-100 px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="font-bold text-[#1c3951]">Response</h2>
+              <div>
+                <h2 className="font-bold text-[#1c3951]">Response</h2>
+                {resp.url && (
+                  <p className="mt-0.5 max-w-md truncate font-mono text-[11px] text-slate-400">
+                    {resp.endpointName ? `${resp.endpointName} · ` : ""}{resp.url}
+                  </p>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-4 text-xs">
                 <span className={`font-bold ${sColor(resp.status)}`}>
                   {resp.status} {resp.statusText}
@@ -1401,7 +1459,7 @@ function LiveAPI({ database, setStorage, setHistory }) {
         </Card>
       )}
       {resp && (
-        <div className="mt-6 flex flex-wrap gap-3">
+        <div className="mt-6 flex flex-wrap items-center gap-3">
           <button
             onClick={saveAsBaseline}
             disabled={saving || !resp.isJson}
@@ -1409,18 +1467,24 @@ function LiveAPI({ database, setStorage, setHistory }) {
           >
             {saving
               ? "Saving…"
-              : liveBaseline
+              : sameSelectedUrl
                 ? "Update Baseline"
                 : "Save as Baseline"}
           </button>
           <Button onClick={send}>Fetch Again</Button>
           {liveBaseline && resp.isJson && liveBaseline.isJson && (
-            <button
-              onClick={compareWithBaseline}
-              className="rounded-lg bg-gradient-to-r from-teal-600 to-sky-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:shadow-md"
-            >
-              Compare with Baseline →
-            </button>
+            sameSelectedUrl ? (
+              <button
+                onClick={compareWithBaseline}
+                className="rounded-lg bg-gradient-to-r from-teal-600 to-sky-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition hover:shadow-md"
+              >
+                Compare with Baseline →
+              </button>
+            ) : (
+              <span className="flex items-center rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                Selected baseline is for a different URL ({liveBaseline.url}). Comparison requires matching endpoints.
+              </span>
+            )
           )}
           {!resp.isJson && (
             <span className="flex items-center rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
@@ -1447,6 +1511,11 @@ function LiveAPI({ database, setStorage, setHistory }) {
             HTTP {liveBaseline.status} · Saved{" "}
             {formatDate(liveBaseline.savedAt)}
           </p>
+          {resp?.url && normalizeUrl(liveBaseline.url) !== normalizeUrl(resp.url) && (
+            <p className="mt-2 text-xs font-medium text-amber-700">
+              Selected baseline is for <span className="font-mono">{liveBaseline.url}</span>, which differs from the current response URL (<span className="font-mono">{resp.url}</span>).
+            </p>
+          )}
         </Card>
       )}
       {comparison && (
@@ -1496,7 +1565,7 @@ function LiveAPI({ database, setStorage, setHistory }) {
               validating={validating}
               rulesSaved={rulesSaved}
               savingRules={savingRules}
-              hasContract={!!liveBaseline?.contractId}
+              hasContract={Boolean(sameSelectedUrl && liveBaseline?.contractId)}
               database={database}
               onGenerate={generateSchemaFromResp}
               onValidate={runValidation}
@@ -2116,12 +2185,16 @@ function TestSuites({ database }) {
   const [activeView, setActiveView] = useState("list");
   const [activeRun, setActiveRun] = useState(null);
   const [runHistory, setRunHistory] = useState({});
+  const [runTotals, setRunTotals] = useState({});
+  const [selectedSuiteId, setSelectedSuiteId] = useState(null);
+  const [historyErrors, setHistoryErrors] = useState({});
   const [showForm, setShowForm] = useState(false);
   const [editSuite, setEditSuite] = useState(null);
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [running, setRunning] = useState(null);
   const [error, setError] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(null);
+  const historyRequestSeq = useRef(0);
 
   useEffect(() => {
     if (!dbUp) return;
@@ -2139,10 +2212,53 @@ function TestSuites({ database }) {
       .catch(() => {});
   }, [dbUp]);
 
+  useEffect(() => {
+    if (suites.length > 0) {
+      setSelectedSuiteId((curr) => (curr && suites.some((s) => s.id === curr) ? curr : suites[0].id));
+    } else {
+      setSelectedSuiteId(null);
+    }
+  }, [suites]);
+
   const persist = (updated) => {
     setLocalSuites(updated);
     if (!dbUp) localStorage.setItem(SUITES_KEY, JSON.stringify(updated));
   };
+
+  const loadHistory = useCallback(async (suiteOrId) => {
+    const suiteId = typeof suiteOrId === "object" && suiteOrId !== null ? suiteOrId.id : suiteOrId;
+    if (!dbUp || !suiteId) return;
+    const seq = ++historyRequestSeq.current;
+    setLoadingHistory(suiteId);
+    try {
+      const r = await fetch(`${API_URL}/api/suites/${suiteId}/runs`);
+      const d = await r.json();
+      if (seq !== historyRequestSeq.current) return;
+      if (!r.ok || !d.success) throw new Error(d.error || "Could not load suite run history.");
+      setRunHistory((prev) => ({ ...prev, [suiteId]: d.runs }));
+      setRunTotals((prev) => ({ ...prev, [suiteId]: typeof d.total === "number" ? d.total : d.runs.length }));
+      setHistoryErrors((prev) => {
+        const next = { ...prev };
+        delete next[suiteId];
+        return next;
+      });
+    } catch (e) {
+      if (seq !== historyRequestSeq.current) return;
+      setRunHistory((prev) => ({ ...prev, [suiteId]: [] }));
+      setRunTotals((prev) => ({ ...prev, [suiteId]: 0 }));
+      setHistoryErrors((prev) => ({ ...prev, [suiteId]: e.message || "Could not load suite run history." }));
+    } finally {
+      if (seq === historyRequestSeq.current) {
+        setLoadingHistory(null);
+      }
+    }
+  }, [dbUp]);
+
+  useEffect(() => {
+    if (selectedSuiteId && dbUp) {
+      loadHistory(selectedSuiteId);
+    }
+  }, [selectedSuiteId, dbUp, loadHistory]);
 
   const handleSaveSuite = async ({ name, description, contractIds }) => {
     if (!dbUp) {
@@ -2159,11 +2275,19 @@ function TestSuites({ database }) {
   };
 
   const handleDelete = async (suite) => {
-    if (!dbUp) { persist(suites.filter((s) => s.id !== suite.id)); setConfirmDelete(null); return; }
+    if (!dbUp) {
+      const nextSuites = suites.filter((s) => s.id !== suite.id);
+      persist(nextSuites);
+      setConfirmDelete(null);
+      return;
+    }
     const r = await fetch(`${API_URL}/api/suites/${suite.id}`, { method: "DELETE" });
     const d = await r.json();
     if (!d.success) { setError(d.error || "Could not delete suite."); setConfirmDelete(null); return; }
     setRemoteSuites((prev) => (prev || []).filter((s) => s.id !== suite.id));
+    setRunHistory((prev) => { const next = { ...prev }; delete next[suite.id]; return next; });
+    setRunTotals((prev) => { const next = { ...prev }; delete next[suite.id]; return next; });
+    setHistoryErrors((prev) => { const next = { ...prev }; delete next[suite.id]; return next; });
     setConfirmDelete(null);
   };
 
@@ -2177,23 +2301,10 @@ function TestSuites({ database }) {
       if (!d.success) { setError(d.error || "Suite run failed."); return; }
       setActiveRun(d.run); setActiveView("run-result");
       setRunHistory((prev) => ({ ...prev, [suite.id]: [d.run, ...(prev[suite.id] || [])] }));
+      setRunTotals((prev) => ({ ...prev, [suite.id]: (prev[suite.id] ?? 0) + 1 }));
+      loadHistory(suite.id);
     } catch (e) { setError(e.message || "Suite run failed."); }
     finally { setRunning(null); }
-  };
-
-  const loadHistory = async (suite) => {
-    if (!dbUp) return;
-    setLoadingHistory(suite.id);
-    try {
-      const r = await fetch(`${API_URL}/api/suites/${suite.id}/runs`);
-      const d = await r.json();
-      if (!r.ok || !d.success) throw new Error(d.error || "Could not load suite run history.");
-      setRunHistory((prev) => ({ ...prev, [suite.id]: d.runs }));
-    } catch (e) {
-      setError(e.message || "Could not load suite run history.");
-    } finally {
-      setLoadingHistory(null);
-    }
   };
 
   if (activeView === "run-result") {
@@ -2201,7 +2312,9 @@ function TestSuites({ database }) {
   }
 
   const totalEndpoints = suites.reduce((sum, s) => sum + (s.contractIds?.length || 0), 0);
-  const recentRuns = Object.values(runHistory).flat().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 5);
+  const selectedSuite = suites.find((s) => s.id === selectedSuiteId) || null;
+  const completedRunsCount = selectedSuiteId ? (runTotals[selectedSuiteId] ?? 0) : 0;
+  const selectedRuns = selectedSuiteId ? (runHistory[selectedSuiteId] || []) : [];
 
   return (
     <>
@@ -2234,31 +2347,82 @@ function TestSuites({ database }) {
       <div className="grid gap-4 sm:grid-cols-3 mb-7">
         <Stat label="Total suites" value={suites.length} />
         <Stat label="Total endpoints" value={totalEndpoints} />
-        <Stat label="Completed runs" value={recentRuns.length} />
+        <Stat label="Completed runs" value={completedRunsCount} />
       </div>
 
-      {recentRuns.length > 0 && (
+      {selectedSuite && (
         <Card className="mb-6 overflow-hidden">
-          <div className="border-b border-slate-100 px-5 py-4">
-            <h2 className="font-bold text-[#1c3951]">Recent runs</h2>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {recentRuns.map((run) => (
-              <div key={run.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-                <div>
-                  <p className="text-sm font-semibold text-slate-700">{run.suiteName}</p>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    {new Date(run.createdAt).toLocaleString()} · {run.durationMs} ms · {run.summary?.total} endpoints
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <StatusBadge status={run.status} />
-                  <Button onClick={() => { setActiveRun(run); setActiveView("run-result"); }}>View results</Button>
-                </div>
+          <div className="border-b border-slate-100 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="font-bold text-[#1c3951]">Recent runs</h2>
+                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
+                  {selectedSuite.name}
+                </span>
               </div>
-            ))}
+              <p className="mt-0.5 text-xs text-slate-400">
+                {completedRunsCount} completed run{completedRunsCount !== 1 ? "s" : ""} recorded
+              </p>
+            </div>
+            {dbUp && (
+              <button
+                onClick={() => loadHistory(selectedSuite.id)}
+                disabled={loadingHistory === selectedSuite.id}
+                className="text-xs text-teal-600 hover:underline disabled:opacity-50"
+              >
+                {loadingHistory === selectedSuite.id ? "Loading…" : "Refresh history"}
+              </button>
+            )}
           </div>
+          {loadingHistory === selectedSuite.id && selectedRuns.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-slate-400">Loading run history…</div>
+          ) : historyErrors[selectedSuite.id] ? (
+            <div className="px-5 py-4 bg-rose-50 text-xs text-rose-600">
+              {historyErrors[selectedSuite.id]}
+            </div>
+          ) : selectedRuns.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-slate-400">
+              No runs yet — click Run suite to execute.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100">
+              {selectedRuns.slice(0, 5).map((run) => (
+                <div key={run.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+                  <div>
+                    <p className="text-sm font-semibold text-slate-700">{run.suiteName}</p>
+                    <p className="mt-0.5 text-xs text-slate-400">
+                      {new Date(run.createdAt).toLocaleString()} · {run.durationMs} ms · {run.summary?.total} endpoints
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StatusBadge status={run.status} />
+                    <Button onClick={() => { setActiveRun(run); setActiveView("run-result"); }}>View results</Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </Card>
+      )}
+
+      {suites.length > 1 && (
+        <div className="mb-4 flex items-center gap-2">
+          <label htmlFor="suite-select" className="text-xs font-bold text-slate-500">
+            Selected suite:
+          </label>
+          <select
+            id="suite-select"
+            value={selectedSuiteId || ""}
+            onChange={(e) => setSelectedSuiteId(e.target.value)}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 outline-none focus:border-teal-500"
+          >
+            {suites.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+        </div>
       )}
 
       {suites.length === 0 ? (
@@ -2282,12 +2446,22 @@ function TestSuites({ database }) {
             const isRunning = running === suite.id;
 
             return (
-              <Card key={suite.id} className="overflow-hidden">
+              <Card
+                key={suite.id}
+                className={`overflow-hidden transition ${
+                  suite.id === selectedSuiteId ? "border-teal-400 ring-2 ring-teal-400/20" : ""
+                }`}
+              >
                 <div className="px-5 py-5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0">
+                    <div className="min-w-0 cursor-pointer" onClick={() => setSelectedSuiteId(suite.id)}>
                       <div className="flex flex-wrap items-center gap-2">
                         <h3 className="text-base font-bold text-[#1c3951] truncate">{suite.name}</h3>
+                        {suite.id === selectedSuiteId && (
+                          <span className="rounded bg-teal-50 px-1.5 py-0.5 text-[10px] font-bold text-teal-700">
+                            Selected
+                          </span>
+                        )}
                         {lastRun && <StatusBadge status={lastRun.status} />}
                       </div>
                       {suite.description && <p className="mt-1 text-xs text-slate-500">{suite.description}</p>}
@@ -2297,6 +2471,17 @@ function TestSuites({ database }) {
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2 items-center">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedSuiteId(suite.id)}
+                        className={`rounded-lg px-2.5 py-2 text-xs font-semibold transition ${
+                          suite.id === selectedSuiteId
+                            ? "bg-teal-50 text-teal-700 border border-teal-300"
+                            : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        }`}
+                      >
+                        {suite.id === selectedSuiteId ? "✓ Selected" : "Select suite"}
+                      </button>
                       <button onClick={() => handleRun(suite)} disabled={isRunning || !!running}
                         className="rounded-lg bg-gradient-to-r from-teal-600 to-sky-600 px-4 py-2 text-xs font-bold text-white shadow-sm disabled:opacity-50 hover:shadow-md transition">
                         {isRunning ? "Running…" : "▶ Run suite"}
@@ -2323,13 +2508,17 @@ function TestSuites({ database }) {
                     <div className="flex items-center justify-between">
                       <span className="text-[10px] font-bold text-slate-400">RUN HISTORY</span>
                       {dbUp && (
-                        <button onClick={() => loadHistory(suite)} disabled={loadingHistory === suite.id}
+                        <button onClick={(e) => { e.stopPropagation(); loadHistory(suite.id); }} disabled={loadingHistory === suite.id}
                           className="text-[10px] text-teal-600 hover:underline disabled:opacity-50">
                           {loadingHistory === suite.id ? "Loading…" : "Refresh"}
                         </button>
                       )}
                     </div>
-                    {history.length === 0 ? (
+                    {loadingHistory === suite.id && history.length === 0 ? (
+                      <p className="mt-2 text-[11px] text-slate-400">Loading run history…</p>
+                    ) : historyErrors[suite.id] ? (
+                      <p className="mt-2 text-[11px] text-rose-500">{historyErrors[suite.id]}</p>
+                    ) : history.length === 0 ? (
                       <p className="mt-2 text-[11px] text-slate-400">No runs yet — click Run suite to execute.</p>
                     ) : (
                       <div className="mt-2 space-y-1.5">
@@ -2340,7 +2529,7 @@ function TestSuites({ database }) {
                               <span className="text-slate-500">{new Date(run.createdAt).toLocaleString()}</span>
                               <span className="text-slate-400">{run.durationMs} ms · {run.summary?.total} endpoints</span>
                             </div>
-                            <button onClick={() => { setActiveRun(run); setActiveView("run-result"); }}
+                            <button onClick={(e) => { e.stopPropagation(); setActiveRun(run); setActiveView("run-result"); }}
                               className="text-teal-600 hover:underline text-[10px]">View</button>
                           </div>
                         ))}

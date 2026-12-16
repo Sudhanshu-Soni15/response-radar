@@ -45,6 +45,100 @@ function expandRulePaths(response, path) {
   return results;
 }
 
+// ── rule validation ───────────────────────────────────────────────────────────
+
+/**
+ * Valid type values recognised by validateResponse.
+ * "any" is a wildcard — it skips type checking entirely.
+ */
+const VALID_RULE_TYPES = new Set([
+  "string", "number", "boolean", "object", "array", "null", "any",
+]);
+
+/**
+ * Validate an array of rule objects before saving or executing them.
+ *
+ * Rules are accepted as-is during suite execution (malformed ones are skipped),
+ * but this function lets callers — primarily the API layer — detect problems
+ * early and surface them as clear errors.
+ *
+ * @param {*} rules - Value to validate (should be an array of rule objects).
+ * @returns {{ valid: boolean, errors: string[] }}
+ */
+export function validateRules(rules) {
+  const errors = [];
+
+  if (rules === null || rules === undefined) {
+    // null/undefined means "no rules configured" — that is always valid.
+    return { valid: true, errors: [] };
+  }
+
+  if (!Array.isArray(rules)) {
+    return { valid: false, errors: ["validationRules must be an array."] };
+  }
+
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    const prefix = `Rule at index ${i}`;
+
+    if (rule === null || rule === undefined) {
+      errors.push(`${prefix}: rule must be an object, got ${rule === null ? "null" : "undefined"}.`);
+      continue;
+    }
+
+    if (typeof rule !== "object" || Array.isArray(rule)) {
+      errors.push(`${prefix}: rule must be a plain object, got ${Array.isArray(rule) ? "array" : typeof rule}.`);
+      continue;
+    }
+
+    // path is required, must be a string, and must not be empty/whitespace-only.
+    // (The root path "" is the conventional way to target the response root object;
+    //  that is intentionally allowed. Whitespace-only strings like "   " are not.)
+    if (!("path" in rule)) {
+      errors.push(`${prefix}: missing required property "path".`);
+    } else if (typeof rule.path !== "string") {
+      errors.push(`${prefix}: "path" must be a string, got ${typeof rule.path}.`);
+    } else if (rule.path !== "" && rule.path.trim() === "") {
+      errors.push(`${prefix}: "path" must not be whitespace-only.`);
+    }
+
+    // type is required and must be a known value
+    if (!("type" in rule)) {
+      errors.push(`${prefix}: missing required property "type".`);
+    } else if (typeof rule.type !== "string") {
+      errors.push(`${prefix}: "type" must be a string, got ${typeof rule.type}.`);
+    } else if (!VALID_RULE_TYPES.has(rule.type)) {
+      errors.push(`${prefix}: "type" value "${rule.type}" is not valid. Allowed: ${[...VALID_RULE_TYPES].join(", ")}.`);
+    }
+
+    // allowedValues, if present, must be an array or null
+    if ("allowedValues" in rule && rule.allowedValues !== null && !Array.isArray(rule.allowedValues)) {
+      errors.push(`${prefix}: "allowedValues" must be an array or null, got ${typeof rule.allowedValues}.`);
+    }
+
+    // additionalFields, if present, must be one of the recognised policy strings
+    if ("additionalFields" in rule && rule.additionalFields !== undefined) {
+      const af = rule.additionalFields;
+      if (af !== "allow" && af !== "warn" && af !== "error") {
+        errors.push(`${prefix}: "additionalFields" must be "allow", "warn", or "error", got ${JSON.stringify(af)}.`);
+      }
+    }
+
+    // items, if present, must be an object with a valid "type" or null
+    if ("items" in rule && rule.items !== null && rule.items !== undefined) {
+      if (typeof rule.items !== "object" || Array.isArray(rule.items)) {
+        errors.push(`${prefix}: "items" must be an object or null, got ${Array.isArray(rule.items) ? "array" : typeof rule.items}.`);
+      } else if ("type" in rule.items && typeof rule.items.type !== "string") {
+        errors.push(`${prefix}: "items.type" must be a string, got ${typeof rule.items.type}.`);
+      } else if ("type" in rule.items && !VALID_RULE_TYPES.has(rule.items.type)) {
+        errors.push(`${prefix}: "items.type" value "${rule.items.type}" is not valid. Allowed: ${[...VALID_RULE_TYPES].join(", ")}.`);
+      }
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
 // ── schema generation ─────────────────────────────────────────────────────────
 
 /**

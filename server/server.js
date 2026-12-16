@@ -3,11 +3,11 @@ import cors from "cors";
 import dotenv from "dotenv";
 import mongoose from "mongoose";
 import { fileURLToPath } from "node:url";
-import { Comparison, Contract, Suite, SuiteRun, connectDatabase, isDatabaseConfigured, isDatabaseConnected } from "./db.js";
+import { Comparison, Contract, Suite, SuiteRun, connectDatabase, disconnectDatabase, stopDatabaseRetry, isDatabaseConfigured, isDatabaseConnected } from "./db.js";
 import { compareResponses, parseJson } from "./comparison.js";
 import { executeLiveRequest } from "./live-request.js";
 import { analyzePerformanceMeasurements } from "./performance-analytics.js";
-import { validateResponse, generateSchema } from "./contract-validator.js";
+import { validateResponse, generateSchema, validateRules } from "./contract-validator.js";
 import { runSuite } from "./suite-runner.js";
 
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
@@ -88,14 +88,26 @@ function performanceHistoryPipeline({ contractId, suiteId, limit, includeIncompl
 }
 
 export function parseComparisonPayload(body) {
-  const { baseline, latest, name = "Untitled comparison", source = "API comparison" } = body ?? {};
+  const { baseline, latest, name = "Untitled comparison", source = "API comparison", validationRules = null } = body ?? {};
   if (baseline === undefined || latest === undefined) throw new Error("Both baseline and latest JSON responses are required.");
   const baselineJson = parseJson(baseline, "Baseline response");
   const latestJson = parseJson(latest, "Latest response");
   if (baselineJson === null || latestJson === null || typeof baselineJson !== "object" || typeof latestJson !== "object") throw new Error("Responses must be JSON objects or arrays.");
   if (typeof name !== "string" || name.trim().length === 0 || name.trim().length > 140) throw new Error("Comparison name must be between 1 and 140 characters.");
   if (!validSource(source)) throw new Error("Comparison source must be between 1 and 60 characters.");
-  return { name: name.trim(), source: source.trim(), baseline: baselineJson, latest: latestJson };
+
+  const check = validateRules(validationRules);
+  if (!check.valid) {
+    throw new Error(`Invalid validationRules: ${check.errors.join(" ")}`);
+  }
+
+  return {
+    name: name.trim(),
+    source: source.trim(),
+    baseline: baselineJson,
+    latest: latestJson,
+    validationRules: Array.isArray(validationRules) ? validationRules : null,
+  };
 }
 
 const serializeComparison = (item) => ({
@@ -126,8 +138,9 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
 
   app.post("/api/compare", (req, res) => {
     try {
-      const { baseline, latest } = parseComparisonPayload({ ...req.body, name: req.body?.name || "Comparison", source: req.body?.source || "API comparison" });
-      return res.json({ success: true, ...compareResponses(baseline, latest) });
+      const payload = parseComparisonPayload({ ...req.body, name: req.body?.name || "Comparison", source: req.body?.source || "API comparison" });
+      const result = compareResponses(payload.baseline, payload.latest, payload.validationRules);
+      return res.json({ success: true, ...result });
     } catch (error) { return res.status(400).json({ success: false, error: error.message }); }
   });
 
@@ -150,8 +163,14 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable. This comparison was not saved to Atlas." });
     try {
       const payload = parseComparisonPayload(req.body);
-      const result = compareResponses(payload.baseline, payload.latest);
-      const comparison = await model.create({ ...payload, result });
+      const result = compareResponses(payload.baseline, payload.latest, payload.validationRules);
+      const comparison = await model.create({
+        name: payload.name,
+        source: payload.source,
+        baseline: payload.baseline,
+        latest: payload.latest,
+        result,
+      });
       return res.status(201).json({ success: true, comparison: serializeComparison(comparison) });
     } catch (error) { return res.status(400).json({ success: false, error: error.message || "Comparison could not be saved." }); }
   });
@@ -172,6 +191,10 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
     const { name, url, baseline, baselineStatus, validationRules } = req.body ?? {};
     if (!name || !url || baseline === undefined) return res.status(400).json({ success: false, error: "Name, URL, and baseline are required." });
+    if (validationRules !== undefined && validationRules !== null) {
+      const check = validateRules(validationRules);
+      if (!check.valid) return res.status(400).json({ success: false, error: `Invalid validationRules: ${check.errors.join(" ")}` });
+    }
     try { const contract = await contractModel.create({ name, url, baseline, baselineStatus, validationRules: validationRules ?? null }); return res.status(201).json({ success: true, contract: serializeContract(contract) }); }
     catch (error) { return res.status(400).json({ success: false, error: error.message || "Contract could not be created." }); }
   });
@@ -183,7 +206,11 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
       if (req.body?.baseline !== undefined) update.baseline = req.body.baseline;
       if (req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
       if (req.body?.name) update.name = req.body.name;
-      if (req.body?.validationRules !== undefined) update.validationRules = req.body.validationRules;
+      if (req.body?.validationRules !== undefined) {
+        const check = validateRules(req.body.validationRules);
+        if (!check.valid) return res.status(400).json({ success: false, error: `Invalid validationRules: ${check.errors.join(" ")}` });
+        update.validationRules = req.body.validationRules;
+      }
       if (req.body?.lastComparisonResult !== undefined) update.lastComparisonResult = req.body.lastComparisonResult;
       const contract = await contractModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
@@ -208,6 +235,10 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     // Stateless validation — no DB required. Useful for local fallback.
     const { response, rules } = req.body ?? {};
     if (response === undefined) return res.status(400).json({ success: false, error: "A response payload is required." });
+    if (rules !== undefined && rules !== null) {
+      const check = validateRules(rules);
+      if (!check.valid) return res.status(400).json({ success: false, error: `Invalid rules: ${check.errors.join(" ")}` });
+    }
     try {
       const result = validateResponse(response, Array.isArray(rules) ? rules : []);
       return res.json({ success: true, ...result });
@@ -426,18 +457,97 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
   app.get("/api/suites/:id/runs", async (req, res) => {
     if (!databaseConnected()) return dbGuard(res);
     try {
-      const runs = await suiteRunModel.find({ suiteId: req.params.id }).sort({ createdAt: -1 }).limit(20).lean();
-      return res.json({ success: true, runs: runs.map(serializeRun) });
+      const runsPromise = suiteRunModel.find({ suiteId: req.params.id }).sort({ createdAt: -1 }).limit(20).lean();
+      const countPromise = typeof suiteRunModel.countDocuments === "function"
+        ? suiteRunModel.countDocuments({ suiteId: req.params.id })
+        : runsPromise.then((runs) => runs.length);
+      const [runs, total] = await Promise.all([runsPromise, countPromise]);
+      return res.json({ success: true, runs: runs.map(serializeRun), total });
     } catch (error) { return castGuard(error, res); }
   });
 
   return app;
 }
 
+const serverShutdownPromises = new WeakMap();
+
+export async function stopServer(server, { mongooseInstance } = {}) {
+  if (server && serverShutdownPromises.has(server)) {
+    return serverShutdownPromises.get(server);
+  }
+
+  const promise = (async () => {
+    // 1. Cancel pending database retry timers immediately so no new attempts start
+    stopDatabaseRetry();
+
+    // 2. Stop accepting new HTTP requests and allow existing in-flight requests to drain
+    let serverCloseError = null;
+    if (server && server.listening) {
+      try {
+        await new Promise((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      } catch (err) {
+        serverCloseError = err;
+      }
+    }
+
+    // 3. Close the MongoDB connection after the HTTP server has finished draining requests
+    await disconnectDatabase(mongooseInstance);
+
+    // 4. Handle HTTP server close errors without silently claiming that shutdown succeeded
+    if (serverCloseError) {
+      throw serverCloseError;
+    }
+  })();
+
+  if (server && typeof server === "object") {
+    serverShutdownPromises.set(server, promise);
+  }
+
+  return promise;
+}
+
+export function setupGracefulShutdown(server, { exitProcess = true, mongooseInstance } = {}) {
+  let isShuttingDown = false;
+  let shutdownPromise = null;
+
+  const shutdown = async (signal) => {
+    if (isShuttingDown) {
+      return shutdownPromise;
+    }
+    isShuttingDown = true;
+    console.log(`Received ${signal}. Shutting down gracefully...`);
+    shutdownPromise = (async () => {
+      try {
+        await stopServer(server, { mongooseInstance });
+        if (exitProcess) process.exit(0);
+      } catch (err) {
+        console.error("Error during graceful shutdown:", err);
+        if (exitProcess) process.exit(1);
+        throw err;
+      }
+    })();
+    return shutdownPromise;
+  };
+
+  const onSigTerm = () => shutdown("SIGTERM");
+  const onSigInt = () => shutdown("SIGINT");
+
+  process.on("SIGTERM", onSigTerm);
+  process.on("SIGINT", onSigInt);
+
+  return () => {
+    process.removeListener("SIGTERM", onSigTerm);
+    process.removeListener("SIGINT", onSigInt);
+  };
+}
+
 const app = createApp();
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  app.listen(PORT, () => console.log(`ResponseRadar backend running on port ${PORT}`));
+  const server = app.listen(PORT, () => console.log(`ResponseRadar backend running on port ${PORT}`));
   connectDatabase();
+  setupGracefulShutdown(server);
 }
 
 export default app;
