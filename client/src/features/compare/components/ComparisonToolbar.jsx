@@ -75,6 +75,10 @@ export function ComparisonToolbar({
             >
               Simulate API Change
             </button>
+            <span
+              aria-hidden="true"
+              className="mx-0.5 hidden h-5 w-px bg-[var(--rr-border)] sm:block"
+            />
             <button
               type="button"
               onClick={onReset}
@@ -89,7 +93,7 @@ export function ComparisonToolbar({
             type="button"
             onClick={onCompare}
             disabled={loading}
-            className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-5 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:w-auto sm:text-[14px]"
+            className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-5 py-2 text-[14px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:w-auto"
           >
             {loading ? (
               <>

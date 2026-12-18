@@ -5,7 +5,7 @@ function getChangeMeta(change) {
   const isBreaking = change.severity === "breaking";
   if (change.kind === "added") {
     return {
-      label: "Added field",
+      label: "Field added",
       glyph: "+",
       pillClass: "border-[#96B332] bg-[#EEF5D3] text-[#2B3D05]",
       accentBorder: "border-l-[#96B332]",
@@ -21,7 +21,7 @@ function getChangeMeta(change) {
   }
   if (change.kind === "removed" && !isBreaking) {
     return {
-      label: "Optional removal",
+      label: "Optional field removed",
       glyph: "−",
       pillClass: "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]",
       accentBorder: "border-l-[#D97706]",
@@ -29,7 +29,7 @@ function getChangeMeta(change) {
   }
   if (change.kind === "removed") {
     return {
-      label: "Removed field",
+      label: "Field removed",
       glyph: "−",
       pillClass: "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]",
       accentBorder: "border-l-[#B84531]",
@@ -40,8 +40,8 @@ function getChangeMeta(change) {
     glyph: "•",
     pillClass: isBreaking
       ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
-      : "border-[#C8C9BE] bg-[var(--rr-sunken)] text-[var(--rr-graphite)]",
-    accentBorder: isBreaking ? "border-l-[#B84531]" : "border-l-[#68716B]",
+      : "border-[#96B332]/70 bg-[#EEF5D3] text-[#2B3D05]",
+    accentBorder: isBreaking ? "border-l-[#B84531]" : "border-l-[#96B332]",
   };
 }
 
@@ -49,10 +49,10 @@ function SeverityPill({ severity }) {
   const isBreaking = severity === "breaking";
   return (
     <span
-      className={`inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-0.5 font-mono text-[12px] font-semibold ${
+      className={`inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-0.5 font-mono text-[12px] font-semibold uppercase tracking-[0.04em] ${
         isBreaking
           ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
-          : "border-[#C8C9BE] bg-[var(--rr-signal-paper)] text-[#4E5751]"
+          : "border-[#96B332]/75 bg-[#EEF5D3] text-[#2B3D05]"
       }`}
     >
       <span
@@ -60,10 +60,10 @@ function SeverityPill({ severity }) {
         className={`inline-block size-1.5 shrink-0 ${
           isBreaking
             ? "rotate-45 bg-[#B84531]"
-            : "rounded-full bg-[#4E5751]"
+            : "rounded-full bg-[#3D520A]"
         }`}
       />
-      <span>{severity || "non-breaking"}</span>
+      <span>{isBreaking ? "BREAKING" : "NON-BREAKING"}</span>
     </span>
   );
 }
@@ -186,10 +186,10 @@ export function DifferenceInspector({ result, loading }) {
       <div className="hidden lg:block">
         <table className="w-full table-fixed border-collapse text-left">
           <colgroup>
-            <col className="w-[36%]" />
-            <col className="w-[25%]" />
-            <col className="w-[25%]" />
-            <col className="w-[14%]" />
+            <col className="w-[35%]" />
+            <col className="w-[24%]" />
+            <col className="w-[24%]" />
+            <col className="w-[17%]" />
           </colgroup>
           <thead className="border-b border-[var(--rr-border)] bg-[var(--rr-sunken)]/70 font-mono text-[12px] uppercase tracking-[0.07em] text-[#4E5751]">
             <tr>
@@ -230,7 +230,7 @@ export function DifferenceInspector({ result, loading }) {
                         </span>
                       )}
                     </div>
-                    <code className="mt-2 block break-all font-mono text-[13px] font-semibold leading-[1.45] text-[var(--rr-graphite)]">
+                    <code className="mt-2 inline-block max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[13px] font-semibold leading-[1.45] text-[var(--rr-graphite)]">
                       {change.path}
                     </code>
                   </td>
@@ -288,7 +288,7 @@ export function DifferenceInspector({ result, loading }) {
                 <SeverityPill severity={change.severity} />
               </div>
 
-              <code className="mt-2.5 block break-all font-mono text-[13px] font-semibold leading-[1.45] text-[var(--rr-graphite)] sm:text-[14px]">
+              <code className="mt-2.5 inline-block max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[13px] font-semibold leading-[1.45] text-[var(--rr-graphite)] sm:text-[14px]">
                 {change.path}
               </code>
 

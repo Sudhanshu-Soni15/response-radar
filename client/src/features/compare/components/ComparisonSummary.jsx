@@ -12,7 +12,7 @@ export function ComparisonSummary({ result, compareSource, loading }) {
             03 / CHANGE REPORT
           </p>
           <h2 className="mt-1 text-[17px] font-semibold leading-[1.35] text-[var(--rr-graphite)] sm:text-[18px]">
-            Change Overview
+            Change Report
           </h2>
         </div>
         {!loading && result && (
@@ -62,8 +62,16 @@ export function ComparisonSummary({ result, compareSource, loading }) {
             <div className="font-mono text-[12px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
               Fields added
             </div>
-            <div className="mt-2.5 font-mono text-[32px] font-semibold leading-none tracking-tight tabular-nums text-[var(--rr-graphite)]">
-              {added}
+            <div className="mt-2.5 flex items-center gap-2.5">
+              <span className="font-mono text-[32px] font-semibold leading-none tracking-tight tabular-nums text-[var(--rr-graphite)]">
+                {added}
+              </span>
+              {added > 0 && (
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-2.5 rounded-full border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)]"
+                />
+              )}
             </div>
             <p className="mt-2 text-[13px] leading-[1.45] text-[#4E5751] sm:text-[14px]">
               Non-breaking additions in latest response
