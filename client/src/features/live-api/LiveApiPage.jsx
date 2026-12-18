@@ -1,6 +1,9 @@
-import { PageHeader } from "../../components/ui/PageHeader";
+import { BaselineComparison } from "./components/BaselineComparison";
+import { BaselinePanel } from "./components/BaselinePanel";
 import { ContractValidator } from "./components/ContractValidator";
+import { LiveApiHeader } from "./components/LiveApiHeader";
 import { RequestComposer } from "./components/RequestComposer";
+import { ResponseEmptyState } from "./components/ResponseEmptyState";
 import { ResponseViewer } from "./components/ResponseViewer";
 import { SavedContracts } from "./components/SavedContracts";
 import { useLiveApi } from "./hooks/useLiveApi";
@@ -22,6 +25,9 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
     copied,
     saving,
     contracts,
+    contractsLoading,
+    contractsError,
+    baselineFeedback,
     sameSelectedUrl,
     showValidator,
     setShowValidator,
@@ -47,15 +53,15 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
   } = useLiveApi({ database, setStorage, setHistory });
 
   return (
-    <>
-      <PageHeader
-        eyebrow="LIVE API TESTING"
-        title="Test and monitor API endpoints"
-        text="Fetch live responses, save baselines, and detect structural drift."
-      />
+    <div className="space-y-7">
+      <LiveApiHeader database={database} />
 
       <SavedContracts
         contracts={contracts}
+        contractsLoading={contractsLoading}
+        contractsError={contractsError}
+        liveBaseline={liveBaseline}
+        activeUrl={url}
         onLoad={loadContract}
         onDelete={deleteContract}
       />
@@ -67,44 +73,69 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
         onUrlChange={handleUrlChange}
         loading={loading}
         liveError={liveError}
+        hasResponse={Boolean(resp)}
         onSend={send}
       />
 
-      <ResponseViewer
-        resp={resp}
-        jsonCollapsed={jsonCollapsed}
-        onToggleCollapse={() => setJsonCollapsed((v) => !v)}
-        copied={copied}
-        onCopy={copyBody}
-        headersOpen={headersOpen}
-        onToggleHeaders={() => setHeadersOpen((v) => !v)}
-        saving={saving}
-        sameSelectedUrl={sameSelectedUrl}
-        onSaveBaseline={saveAsBaseline}
-        onFetchAgain={send}
-        liveBaseline={liveBaseline}
-        onCompareBaseline={compareWithBaseline}
-        comparison={comparison}
-      />
+      {/* Response & Baseline Workspace: ~67% Response | ~33% Baseline on Desktop */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
+        <div className="min-w-0 lg:col-span-8">
+          {resp ? (
+            <ResponseViewer
+              resp={resp}
+              jsonCollapsed={jsonCollapsed}
+              onToggleCollapse={() => setJsonCollapsed((v) => !v)}
+              copied={copied}
+              onCopy={copyBody}
+              headersOpen={headersOpen}
+              onSelectTab={setHeadersOpen}
+            />
+          ) : (
+            <ResponseEmptyState loading={loading} url={url} />
+          )}
+        </div>
 
-      {/* ── Contract Validator ──────────────────────────────────────────── */}
+        <div className="min-w-0 lg:col-span-4">
+          <BaselinePanel
+            resp={resp}
+            liveBaseline={liveBaseline}
+            sameSelectedUrl={sameSelectedUrl}
+            saving={saving}
+            loading={loading}
+            baselineFeedback={baselineFeedback}
+            rulesCount={Array.isArray(localRules) ? localRules.length : 0}
+            onSaveBaseline={saveAsBaseline}
+            onFetchAgain={send}
+            onCompareBaseline={compareWithBaseline}
+          />
+        </div>
+      </div>
+
+      <BaselineComparison comparison={comparison} />
+
+      {/* Contract Validation: dedicated full-width section */}
       {resp?.isJson && (
-        <div className="mt-8">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <section aria-label="Contract validation" className="space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3 border-t border-[var(--rr-border)] pt-6">
             <div>
-              <h2 className="font-bold text-[#1c3951]">Contract Validator</h2>
-              <p className="mt-1 text-xs text-slate-500">
-                Define rules for this endpoint and validate live responses
-                against them.
+              <p className="font-mono text-[12px] font-semibold uppercase tracking-[0.08em] text-[#4E5751]">
+                05 / CONTRACT VALIDATION
               </p>
+              <h2 className="mt-1 text-[17px] font-semibold leading-[1.35] text-[var(--rr-graphite)] sm:text-[18px]">
+                Contract Validation
+              </h2>
             </div>
+
             <button
+              type="button"
               onClick={() => setShowValidator((v) => !v)}
-              className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-bold text-slate-600 hover:border-teal-400 hover:bg-teal-50"
+              aria-expanded={showValidator}
+              className="inline-flex min-h-[38px] items-center rounded-[4px] border border-[#BFC2B6] bg-[var(--rr-surface)] px-3.5 py-1.5 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:border-[var(--rr-graphite)] hover:bg-[var(--rr-sunken)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)]"
             >
-              {showValidator ? "Hide validator" : "Open validator"}
+              {showValidator ? "Hide Validator" : "Show Validator"}
             </button>
           </div>
+
           {showValidator && (
             <ContractValidator
               localRules={localRules}
@@ -125,8 +156,8 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
               onClearResult={() => setValidationResult(null)}
             />
           )}
-        </div>
+        </section>
       )}
-    </>
+    </div>
   );
 }

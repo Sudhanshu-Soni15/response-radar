@@ -34,9 +34,16 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [contracts, setContracts] = useState(safeContracts);
+  const [contractsLoadedForDb, setContractsLoadedForDb] = useState("");
+  const [contractsError, setContractsError] = useState("");
+  const [baselineFeedback, setBaselineFeedback] = useState("");
+  const contractsLoading =
+    database === "Database Connected" &&
+    contractsLoadedForDb !== database &&
+    !contractsError;
 
   // Contract Validator state
-  const [showValidator, setShowValidator] = useState(false);
+  const [showValidator, setShowValidator] = useState(true);
   const [validationResult, setValidationResult] = useState(null);
   const [validating, setValidating] = useState(false);
   const [validationError, setValidationError] = useState("");
@@ -58,11 +65,22 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     let cancelled = false;
     fetchContracts()
       .then((data) => {
-        if (!cancelled && data.success && Array.isArray(data.contracts)) {
-          setContracts(data.contracts);
+        if (!cancelled) {
+          setContractsError("");
+          if (data.success && Array.isArray(data.contracts)) {
+            setContracts(data.contracts);
+          }
+          setContractsLoadedForDb(database);
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!cancelled) {
+          setContractsError(
+            err?.message || "Saved contracts could not be loaded from Atlas.",
+          );
+          setContractsLoadedForDb(database);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -96,6 +114,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setValidationResult(null);
     setValidationError("");
     setLiveError("");
+    setBaselineFeedback("");
 
     const matchingContract = contracts.find(
       (c) => normalizeUrl(c.url) === normalizeUrl(newUrl),
@@ -143,6 +162,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     const requestSequence = ++liveRequestSequence.current;
     setLoading(true);
     setLiveError("");
+    setBaselineFeedback("");
     setResp(null);
     setComparison(null);
     setValidationResult(null);
@@ -201,6 +221,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     if (!resp || !resp.url) return;
     setSaving(true);
     setLiveError("");
+    setBaselineFeedback("");
     const responseUrl = resp.url.trim();
     const responseName =
       resp.endpointName || endpointName.trim() || responseUrl;
@@ -242,6 +263,11 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         ]);
         setLiveBaseline({ ...entry, contractId: d.contract.id });
         setComparison(null);
+        setBaselineFeedback(
+          isSameUrl
+            ? "Baseline updated in MongoDB Atlas."
+            : "Baseline saved to MongoDB Atlas.",
+        );
         try {
           const refreshedContracts = await refreshContractsList();
           setContracts(refreshedContracts);
@@ -266,8 +292,14 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
         setContracts(next);
         setLiveBaseline({ ...entry, id: saved.id });
+        setBaselineFeedback(
+          isSameUrl
+            ? "Baseline updated in LocalStorage (Atlas unavailable)."
+            : "Baseline saved to LocalStorage (Atlas unavailable).",
+        );
       }
     } catch (error) {
+      setBaselineFeedback("");
       setLiveError(error.message || "Baseline could not be saved. Please retry.");
     } finally {
       setSaving(false);
@@ -387,6 +419,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setResp(null);
     setComparison(null);
     setLiveError("");
+    setBaselineFeedback("");
     loadValidationRulesFromContract(c);
   };
 
@@ -411,6 +444,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       setLiveBaseline(null);
       setLocalRules(null);
       setRulesSaved(false);
+      setBaselineFeedback("");
     }
   };
 
@@ -501,6 +535,9 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     copied,
     saving,
     contracts,
+    contractsLoading,
+    contractsError,
+    baselineFeedback,
     sameSelectedUrl,
     showValidator,
     setShowValidator,
