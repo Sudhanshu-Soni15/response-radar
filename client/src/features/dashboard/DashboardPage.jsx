@@ -15,7 +15,7 @@ export function DashboardPage({
   onView,
 }) {
   return (
-    <div className="space-y-6">
+    <div className="space-y-7">
       <DashboardHeader onCompare={onCompare} onLiveApi={onLiveApi} />
       <DashboardMetrics stats={stats} />
       {history.length ? (
