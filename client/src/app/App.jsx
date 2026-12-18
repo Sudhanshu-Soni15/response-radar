@@ -128,6 +128,11 @@ export function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const goLiveApi = () => {
+    setPage("Live API");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const addLocalComparison = (
     nextResult,
     source,
@@ -182,7 +187,10 @@ export function App() {
           stats={stats}
           history={history}
           storage={storage}
+          connection={connection}
+          database={database}
           onCompare={goCompare}
+          onLiveApi={goLiveApi}
           onView={viewComparison}
         />
       )}
