@@ -1,17 +1,15 @@
 import { useState } from "react";
-import { Button } from "../../components/ui/Button";
-import { Card } from "../../components/ui/Card";
-import { DiffTable } from "../../components/ui/DiffTable";
-import { EmptyState } from "../../components/ui/EmptyState";
-import { PageHeader } from "../../components/ui/PageHeader";
-import { Stat } from "../../components/ui/Stat";
 import {
   compareStateless,
   createAtlasComparison,
 } from "../../services/comparisonsApi";
 import { baselineDemo, latestDemo } from "../../utils/constants";
 import { pretty, titleFor } from "../../utils/formatters";
-import { JsonEditor } from "./components/JsonEditor";
+import { CompareHeader } from "./components/CompareHeader";
+import { ComparisonSummary } from "./components/ComparisonSummary";
+import { ComparisonToolbar } from "./components/ComparisonToolbar";
+import { DifferenceInspector } from "./components/DifferenceInspector";
+import { JsonComparisonWorkspace } from "./components/JsonComparisonWorkspace";
 
 export function ComparePage({
   baseline,
@@ -31,19 +29,57 @@ export function ComparePage({
   onLocalComparisonSaved,
 }) {
   const [loading, setLoading] = useState(false);
+  const [editorErrors, setEditorErrors] = useState({
+    baseline: "",
+    latest: "",
+  });
+
+  const handleBaselineChange = (value) => {
+    setBaseline(value);
+    if (editorErrors.baseline) {
+      setEditorErrors((prev) => ({ ...prev, baseline: "" }));
+    }
+    if (error) setError("");
+  };
+
+  const handleLatestChange = (value) => {
+    setLatest(value);
+    if (editorErrors.latest) {
+      setEditorErrors((prev) => ({ ...prev, latest: "" }));
+    }
+    if (error) setError("");
+  };
 
   const compare = async () => {
+    if (loading) return;
     setLoading(true);
     setError("");
+    setEditorErrors({ baseline: "", latest: "" });
+
+    let baselineParseError = "";
+    let latestParseError = "";
     try {
       JSON.parse(baseline);
+    } catch (parseError) {
+      baselineParseError = `Invalid JSON: ${parseError.message}`;
+    }
+    try {
       JSON.parse(latest);
     } catch (parseError) {
+      latestParseError = `Invalid JSON: ${parseError.message}`;
+    }
+
+    if (baselineParseError || latestParseError) {
       setResult(null);
-      setError(`Invalid JSON: ${parseError.message}`);
+      setCompareSource("");
+      setEditorErrors({
+        baseline: baselineParseError,
+        latest: latestParseError,
+      });
       setLoading(false);
       return;
     }
+
     try {
       if (database === "Database Connected") {
         const { ok, data } = await createAtlasComparison({
@@ -66,6 +102,7 @@ export function ComparePage({
       setCompareSource("Saved locally — Atlas unavailable");
     } catch (err) {
       setResult(null);
+      setCompareSource("");
       setError(
         err instanceof TypeError
           ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
@@ -83,6 +120,7 @@ export function ComparePage({
     setResult(null);
     setError("");
     setCompareSource("");
+    setEditorErrors({ baseline: "", latest: "" });
   };
 
   const reset = () => {
@@ -92,97 +130,35 @@ export function ComparePage({
     setResult(null);
     setError("");
     setCompareSource("");
+    setEditorErrors({ baseline: "", latest: "" });
   };
 
-  const changes = result?.changes || [];
-
   return (
-    <>
-      <PageHeader
-        eyebrow="RESPONSE COMPARISON"
-        title="Inspect API changes with confidence"
-        text="Structural changes only; ordinary values are ignored."
-        action={<Button onClick={reset}>Reset</Button>}
+    <div className="space-y-7">
+      <CompareHeader />
+      <ComparisonToolbar
+        inputSource={inputSource}
+        loading={loading}
+        onLoadDemo={() => setDemo(false)}
+        onSimulateChange={() => setDemo(true)}
+        onReset={reset}
+        onCompare={compare}
       />
-      <Card className="p-4 sm:p-6">
-        <div className="mb-5 flex flex-wrap justify-between gap-3">
-          <div>
-            <h2 className="font-bold text-[#1c3951]">Compare responses</h2>
-            <p className="mt-1 text-xs text-slate-500">
-              Demo data is simulated, never a live API result.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => setDemo(false)}>Load Demo</Button>
-            <Button onClick={() => setDemo(true)}>Simulate API Change</Button>
-            <button
-              onClick={compare}
-              disabled={loading}
-              className="rounded-lg bg-gradient-to-r from-teal-600 to-sky-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-60"
-            >
-              {loading ? "Comparing…" : "Compare Responses →"}
-            </button>
-          </div>
-        </div>
-        <div className="grid gap-4 lg:grid-cols-2">
-          <JsonEditor
-            title="Baseline Response"
-            value={baseline}
-            onChange={setBaseline}
-            tone="border-t-blue-500"
-          />
-          <JsonEditor
-            title="Latest Response"
-            value={latest}
-            onChange={setLatest}
-            tone="border-t-teal-500"
-          />
-        </div>
-        {error && (
-          <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-            {error}
-          </div>
-        )}
-      </Card>
-      <div className="mb-4 mt-8">
-        <h2 className="font-bold text-[#1c3951]">Change overview</h2>
-        <p className="mt-1 text-xs text-slate-500">
-          {result
-            ? `${changes.length} structural changes · ${compareSource}`
-            : "Run a comparison to inspect your response contract."}
-        </p>
-      </div>
-      <div className="grid gap-4 sm:grid-cols-3">
-        <Stat
-          label="Breaking changes"
-          value={result?.summary.breaking ?? "—"}
-        />
-        <Stat label="Fields added" value={result?.summary.added ?? "—"} />
-        <Stat
-          label="Structure status"
-          value={
-            result ? (result.summary.unchanged ? "Stable" : "Changed") : "—"
-          }
-        />
-      </div>
-      <Card className="mt-6 overflow-hidden">
-        <div className="border-b border-slate-100 px-5 py-5">
-          <h2 className="font-bold text-[#1c3951]">Detailed differences</h2>
-        </div>
-        {!result ? (
-          <EmptyState
-            title="Your results will appear here"
-            text="Load a demo or paste two JSON responses, then compare."
-          />
-        ) : !changes.length ? (
-          <EmptyState
-            title="No structural changes detected"
-            text="Fields and types match."
-          />
-        ) : (
-          <DiffTable changes={changes} />
-        )}
-      </Card>
-    </>
+      <JsonComparisonWorkspace
+        baseline={baseline}
+        latest={latest}
+        onBaselineChange={handleBaselineChange}
+        onLatestChange={handleLatestChange}
+        baselineError={editorErrors.baseline}
+        latestError={editorErrors.latest}
+        globalError={error}
+      />
+      <ComparisonSummary
+        result={result}
+        compareSource={compareSource}
+        loading={loading}
+      />
+      <DifferenceInspector result={result} loading={loading} />
+    </div>
   );
 }
