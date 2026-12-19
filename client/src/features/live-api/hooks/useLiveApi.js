@@ -29,6 +29,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   const [liveError, setLiveError] = useState("");
   const [liveBaseline, setLiveBaseline] = useState(null);
   const [comparison, setComparison] = useState(null);
+  const [comparisonContext, setComparisonContext] = useState(null);
   const [jsonCollapsed, setJsonCollapsed] = useState(false);
   const [headersOpen, setHeadersOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -111,6 +112,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
 
     setResp(null);
     setComparison(null);
+    setComparisonContext(null);
     setValidationResult(null);
     setValidationError("");
     setLiveError("");
@@ -165,6 +167,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setBaselineFeedback("");
     setResp(null);
     setComparison(null);
+    setComparisonContext(null);
     setValidationResult(null);
     setValidationError("");
     try {
@@ -263,6 +266,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         ]);
         setLiveBaseline({ ...entry, contractId: d.contract.id });
         setComparison(null);
+        setComparisonContext(null);
         setBaselineFeedback(
           isSameUrl
             ? "Baseline updated in MongoDB Atlas."
@@ -292,6 +296,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
         setContracts(next);
         setLiveBaseline({ ...entry, id: saved.id });
+        setComparison(null);
+        setComparisonContext(null);
         setBaselineFeedback(
           isSameUrl
             ? "Baseline updated in LocalStorage (Atlas unavailable)."
@@ -324,15 +330,24 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       validationRules: localRules || undefined,
     };
 
+    const nextContext = {
+      baselineName: liveBaseline.name,
+      baselineUrl: liveBaseline.url,
+      responseUrl: resp.url,
+      baselineSavedAt: liveBaseline.savedAt || null,
+    };
+
     if (database === "Database Connected") {
       try {
         const { ok, data: d } = await createAtlasComparison(payload);
         if (!ok || !d.success || !d.comparison?.result) {
           setComparison(null);
+          setComparisonContext(null);
           throw new Error(d.error || "Comparison failed.");
         }
         const backendResult = d.comparison.result;
         setComparison(backendResult);
+        setComparisonContext(nextContext);
         setHistory((items) => [d.comparison, ...items]);
         if (liveBaseline.contractId) {
           updateContractLastComparison(
@@ -347,6 +362,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         return;
       } catch (err) {
         setComparison(null);
+        setComparisonContext(null);
         setLiveError(
           err instanceof TypeError
             ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
@@ -360,10 +376,12 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       const { ok, data: d } = await compareStateless(payload);
       if (!ok || !d.success) {
         setComparison(null);
+        setComparisonContext(null);
         throw new Error(d.error || "Comparison failed.");
       }
       const backendResult = { changes: d.changes, summary: d.summary };
       setComparison(backendResult);
+      setComparisonContext(nextContext);
       const record = {
         id: `live-${Date.now()}-${Math.random().toString(16).slice(2)}`,
         name: recordName,
@@ -383,6 +401,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       }
     } catch (err) {
       setComparison(null);
+      setComparisonContext(null);
       setLiveError(
         err instanceof TypeError
           ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
@@ -418,6 +437,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     });
     setResp(null);
     setComparison(null);
+    setComparisonContext(null);
     setLiveError("");
     setBaselineFeedback("");
     loadValidationRulesFromContract(c);
@@ -442,6 +462,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
 
     if (liveBaseline?.contractId === c.id || liveBaseline?.id === c.id) {
       setLiveBaseline(null);
+      setComparison(null);
+      setComparisonContext(null);
       setLocalRules(null);
       setRulesSaved(false);
       setBaselineFeedback("");
@@ -528,6 +550,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     liveError,
     liveBaseline,
     comparison,
+    comparisonContext,
     jsonCollapsed,
     setJsonCollapsed,
     headersOpen,

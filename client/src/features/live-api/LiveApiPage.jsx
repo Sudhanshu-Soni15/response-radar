@@ -18,6 +18,7 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
     liveError,
     liveBaseline,
     comparison,
+    comparisonContext,
     jsonCollapsed,
     setJsonCollapsed,
     headersOpen,
@@ -111,7 +112,10 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
         </div>
       </div>
 
-      <BaselineComparison comparison={comparison} />
+      <BaselineComparison
+        comparison={comparison}
+        comparisonContext={comparisonContext}
+      />
 
       {/* Contract Validation: dedicated full-width section */}
       {resp?.isJson && (

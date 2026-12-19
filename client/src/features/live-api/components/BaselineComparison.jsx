@@ -1,4 +1,12 @@
 import { useState } from "react";
+import { formatDate } from "../../../utils/formatters";
+
+function formatSavedTimestamp(value) {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return null;
+  return formatDate(value);
+}
 
 function InspectableCell({ value, tone = "neutral" }) {
   const [expanded, setExpanded] = useState(false);
@@ -47,13 +55,14 @@ function InspectableCell({ value, tone = "neutral" }) {
   );
 }
 
-export function BaselineComparison({ comparison }) {
+export function BaselineComparison({ comparison, comparisonContext = null }) {
   if (!comparison) return null;
 
   const changes = comparison.changes || [];
   const breaking = comparison.summary?.breaking ?? 0;
   const added = comparison.summary?.added ?? 0;
   const unchanged = Boolean(comparison.summary?.unchanged);
+  const savedAtText = formatSavedTimestamp(comparisonContext?.baselineSavedAt);
 
   return (
     <section aria-label="Baseline comparison results" className="space-y-4">
@@ -71,6 +80,52 @@ export function BaselineComparison({ comparison }) {
           detected
         </span>
       </div>
+
+      {comparisonContext && (
+        <dl
+          aria-label="Comparison context"
+          className="grid grid-cols-1 gap-3 rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)] px-4 py-3.5 sm:grid-cols-2 lg:grid-cols-4 sm:px-5"
+        >
+          <div className="min-w-0">
+            <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+              Baseline endpoint
+            </dt>
+            <dd className="mt-1 break-words text-[13.5px] font-semibold text-[var(--rr-graphite)]">
+              {comparisonContext.baselineName || "—"}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+              Baseline saved
+            </dt>
+            <dd className="mt-1 font-mono text-[12.5px] text-[var(--rr-graphite)]">
+              {savedAtText || "Not recorded"}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+              Baseline URL
+            </dt>
+            <dd
+              title={comparisonContext.baselineUrl || undefined}
+              className="mt-1 break-all font-mono text-[12.5px] text-[#4E5751]"
+            >
+              {comparisonContext.baselineUrl || "—"}
+            </dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+              Current response URL
+            </dt>
+            <dd
+              title={comparisonContext.responseUrl || undefined}
+              className="mt-1 break-all font-mono text-[12.5px] text-[#4E5751]"
+            >
+              {comparisonContext.responseUrl || "—"}
+            </dd>
+          </div>
+        </dl>
+      )}
 
       {/* Integrated 3-column summary strip */}
       <div className="grid grid-cols-1 divide-y divide-[var(--rr-border)] rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)] md:grid-cols-3 md:divide-x md:divide-y-0">
@@ -129,10 +184,12 @@ export function BaselineComparison({ comparison }) {
       {changes.length === 0 ? (
         <div className="rounded-[6px] border border-[#96B332] bg-[#EEF5D3]/60 px-5 py-5">
           <h3 className="text-[16px] font-semibold text-[#253404]">
-            No structural changes detected
+            Structure unchanged
           </h3>
-          <p className="mt-1 text-[14px] text-[#334707]">
-            The live response structure matches the saved baseline cleanly.
+          <p className="mt-1 text-[14px] leading-[1.55] text-[#334707]">
+            No structural differences detected. Field values may differ;
+            ResponseRadar compares field presence, nesting and data types, not
+            ordinary primitive values.
           </p>
         </div>
       ) : (
