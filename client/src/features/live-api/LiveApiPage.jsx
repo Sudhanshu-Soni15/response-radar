@@ -19,12 +19,14 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
     liveBaseline,
     comparison,
     comparisonContext,
+    comparing,
     jsonCollapsed,
     setJsonCollapsed,
     headersOpen,
     setHeadersOpen,
     copied,
     saving,
+    savingMode,
     contracts,
     contractsLoading,
     contractsError,
@@ -35,11 +37,12 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
     validationResult,
     setValidationResult,
     validating,
+    generatingSchema,
     validationError,
     savingRules,
     rulesSaved,
     localRules,
-    setLocalRules,
+    clearRules,
     handleUrlChange,
     send,
     saveAsBaseline,
@@ -102,6 +105,8 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
             liveBaseline={liveBaseline}
             sameSelectedUrl={sameSelectedUrl}
             saving={saving}
+            savingMode={savingMode}
+            comparing={comparing}
             loading={loading}
             baselineFeedback={baselineFeedback}
             rulesCount={Array.isArray(localRules) ? localRules.length : 0}
@@ -140,26 +145,45 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
             </button>
           </div>
 
-          {showValidator && (
-            <ContractValidator
-              localRules={localRules}
-              updateRule={updateRule}
-              setLocalRules={setLocalRules}
-              validationResult={validationResult}
-              validationError={validationError}
-              validating={validating}
-              rulesSaved={rulesSaved}
-              savingRules={savingRules}
-              hasContract={Boolean(
-                sameSelectedUrl && liveBaseline?.contractId,
-              )}
-              database={database}
-              onGenerate={generateSchemaFromResp}
-              onValidate={runValidation}
-              onSaveRules={saveRulesToContract}
-              onClearResult={() => setValidationResult(null)}
-            />
-          )}
+          {showValidator && (() => {
+            const isAtlasSaveTarget = Boolean(
+              sameSelectedUrl &&
+                liveBaseline?.contractId &&
+                database === "Database Connected",
+            );
+            const isLocalSaveTarget = Boolean(
+              sameSelectedUrl &&
+                !liveBaseline?.contractId &&
+                liveBaseline?.id?.startsWith("local-"),
+            );
+            const canPersistRules = isAtlasSaveTarget || isLocalSaveTarget;
+            const atlasContractOffline = Boolean(
+              sameSelectedUrl &&
+                liveBaseline?.contractId &&
+                database !== "Database Connected",
+            );
+            return (
+              <ContractValidator
+                localRules={localRules}
+                updateRule={updateRule}
+                onClearRules={clearRules}
+                validationResult={validationResult}
+                validationError={validationError}
+                validating={validating}
+                generatingSchema={generatingSchema}
+                rulesSaved={rulesSaved}
+                savingRules={savingRules}
+                hasContract={canPersistRules}
+                canPersistRules={canPersistRules}
+                atlasContractOffline={atlasContractOffline}
+                database={database}
+                onGenerate={generateSchemaFromResp}
+                onValidate={runValidation}
+                onSaveRules={saveRulesToContract}
+                onClearResult={() => setValidationResult(null)}
+              />
+            );
+          })()}
         </section>
       )}
     </div>

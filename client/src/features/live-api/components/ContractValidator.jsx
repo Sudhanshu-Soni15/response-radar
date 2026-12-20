@@ -132,23 +132,27 @@ export function ContractValidator({
   localRules,
   updateRule,
   setLocalRules,
+  onClearRules,
   validationResult,
   validationError,
   validating,
+  generatingSchema = false,
   rulesSaved,
   savingRules,
   hasContract,
+  canPersistRules,
+  atlasContractOffline = false,
   database,
   onGenerate,
   onValidate,
   onSaveRules,
   onClearResult,
 }) {
-  const canSave =
-    hasContract &&
-    database === "Database Connected" &&
-    localRules &&
-    !rulesSaved;
+  const persistAllowed =
+    canPersistRules !== undefined
+      ? canPersistRules
+      : hasContract && database === "Database Connected";
+  const canSave = persistAllowed && localRules && !rulesSaved;
 
   return (
     <div className="space-y-6">
@@ -170,7 +174,9 @@ export function ContractValidator({
             <button
               type="button"
               onClick={onGenerate}
-              className="inline-flex min-h-[40px] items-center gap-2 rounded-[4px] border border-[#BFC2B6] bg-[var(--rr-surface)] px-3.5 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:border-[var(--rr-graphite)] hover:bg-[var(--rr-sunken)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+              disabled={generatingSchema}
+              aria-busy={generatingSchema}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-[4px] border border-[#BFC2B6] bg-[var(--rr-surface)] px-3.5 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:border-[var(--rr-graphite)] hover:bg-[var(--rr-sunken)] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
             >
               <svg
                 viewBox="0 0 16 16"
@@ -184,7 +190,9 @@ export function ContractValidator({
               >
                 <path d="M5.5 3.5H3.5v9h2M10.5 3.5h2v9h-2M8 5.5v5" />
               </svg>
-              <span>Generate from response</span>
+              <span>
+                {generatingSchema ? "Generating..." : "Generate from response"}
+              </span>
             </button>
 
             {localRules && (
@@ -193,9 +201,10 @@ export function ContractValidator({
                   type="button"
                   onClick={onValidate}
                   disabled={validating}
-                  className="inline-flex min-h-[40px] items-center gap-2 rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+                  aria-busy={validating}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
                 >
-                  {validating ? "Validating…" : "Validate Response →"}
+                  {validating ? "Validating..." : "Validate Response →"}
                 </button>
 
                 {canSave && (
@@ -203,9 +212,10 @@ export function ContractValidator({
                     type="button"
                     onClick={onSaveRules}
                     disabled={savingRules}
-                    className="inline-flex min-h-[40px] items-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)] px-3.5 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[#CCE85E] disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+                    aria-busy={savingRules}
+                    className="inline-flex min-h-[40px] items-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)] px-3.5 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[#CCE85E] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
                   >
-                    {savingRules ? "Saving…" : "Save rules to contract"}
+                    {savingRules ? "Saving rules..." : "Save rules to contract"}
                   </button>
                 )}
 
@@ -227,9 +237,11 @@ export function ContractValidator({
                   </span>
                 )}
 
-                {!hasContract && (
+                {!persistAllowed && (
                   <span className="inline-flex min-h-[36px] items-center rounded-[4px] border border-[#D97706]/50 bg-[#FEF3C7] px-3 py-1.5 text-[12.5px] font-medium text-[#78350F]">
-                    Save baseline first to persist rules
+                    {atlasContractOffline
+                      ? "Atlas unavailable — reconnect to save rules"
+                      : "Save baseline first to persist rules"}
                   </span>
                 )}
               </>
@@ -237,12 +249,30 @@ export function ContractValidator({
           </div>
         </div>
 
+        {validating && (
+          <div
+            role="status"
+            className="mt-4 rounded-[4px] border border-[#C8C9BE] bg-[var(--rr-signal-paper)] px-4 py-3 font-mono text-[13px] font-medium text-[var(--rr-graphite)]"
+          >
+            Validation in progress...
+          </div>
+        )}
+
+        {!validating && !validationResult && !validationError && localRules && (
+          <p className="mt-3 font-mono text-[12px] text-[#4E5751]">
+            Validation not run yet for the current response and rules.
+          </p>
+        )}
+
         {validationError && (
           <div
             role="alert"
             className="mt-4 rounded-[4px] border border-[#B84531]/45 bg-[#F2765B]/15 px-4 py-3 text-[13px] font-medium text-[#8F2916]"
           >
-            {validationError}
+            <strong className="mr-1.5 font-mono text-[12px] uppercase tracking-[0.04em]">
+              Validation unavailable:
+            </strong>
+            <span>{validationError}</span>
           </div>
         )}
       </div>
@@ -257,8 +287,12 @@ export function ContractValidator({
             <button
               type="button"
               onClick={() => {
-                setLocalRules(null);
-                onClearResult();
+                if (onClearRules) {
+                  onClearRules();
+                } else {
+                  setLocalRules?.(null);
+                  onClearResult?.();
+                }
               }}
               className="font-mono text-[12px] font-semibold text-[#4E5751] underline decoration-[#BFC2B6] underline-offset-2 transition hover:text-[#8F2916]"
             >

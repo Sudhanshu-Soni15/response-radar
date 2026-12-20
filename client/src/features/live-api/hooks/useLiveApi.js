@@ -16,10 +16,28 @@ import {
   updateContractLastComparison,
   validateResponseApi,
 } from "../api";
+import {
+  buildLocalSavedContract,
+  createBaselineSaveGuard,
+  mergeContractRecord,
+  runGuardedBaselineSave,
+} from "./baselineSaveGuard";
+import { createComparisonGuard, runGuardedComparison } from "./comparisonGuard";
+import {
+  cloneRules,
+  createValidationGuard,
+  persistLocalContractRules,
+  runGuardedRuleSave,
+  runGuardedSchemaGeneration,
+  runGuardedValidation,
+} from "./validationGuard";
 
 export function useLiveApi({ database, setStorage, setHistory }) {
   const inFlightController = useRef(null);
   const liveRequestSequence = useRef(0);
+  const [comparisonGuard] = useState(createComparisonGuard);
+  const [baselineSaveGuard] = useState(createBaselineSaveGuard);
+  const [validationGuard] = useState(createValidationGuard);
   const [url, setLiveUrl] = useState(
     "https://jsonplaceholder.typicode.com/users/1",
   );
@@ -30,10 +48,12 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   const [liveBaseline, setLiveBaseline] = useState(null);
   const [comparison, setComparison] = useState(null);
   const [comparisonContext, setComparisonContext] = useState(null);
+  const [comparing, setComparing] = useState(false);
   const [jsonCollapsed, setJsonCollapsed] = useState(false);
   const [headersOpen, setHeadersOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [savingMode, setSavingMode] = useState(null);
   const [contracts, setContracts] = useState(safeContracts);
   const [contractsLoadedForDb, setContractsLoadedForDb] = useState("");
   const [contractsError, setContractsError] = useState("");
@@ -47,19 +67,43 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   const [showValidator, setShowValidator] = useState(true);
   const [validationResult, setValidationResult] = useState(null);
   const [validating, setValidating] = useState(false);
+  const [generatingSchema, setGeneratingSchema] = useState(false);
   const [validationError, setValidationError] = useState("");
   const [savingRules, setSavingRules] = useState(false);
   const [rulesSaved, setRulesSaved] = useState(false);
   const [localRules, setLocalRules] = useState(null);
 
   useEffect(() => {
+    baselineSaveGuard.activate();
+    validationGuard.activate();
     return () => {
       if (inFlightController.current) {
         inFlightController.current.abort();
         inFlightController.current = null;
       }
+      comparisonGuard.invalidate();
+      baselineSaveGuard.dispose();
+      validationGuard.dispose();
     };
-  }, []);
+  }, [comparisonGuard, baselineSaveGuard, validationGuard]);
+
+  const invalidateComparison = () => {
+    comparisonGuard.invalidate();
+    setComparing(false);
+  };
+
+  const invalidateBaselineSaveUi = () => {
+    baselineSaveGuard.invalidateWorkspace();
+    setSaving(false);
+    setSavingMode(null);
+  };
+
+  const invalidateValidation = () => {
+    validationGuard.invalidateWorkspace();
+    setValidating(false);
+    setGeneratingSchema(false);
+    setSavingRules(false);
+  };
 
   useEffect(() => {
     if (database !== "Database Connected") return;
@@ -90,7 +134,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   // When a contract is loaded, populate its validation rules into the editor
   const loadValidationRulesFromContract = (c) => {
     if (Array.isArray(c.validationRules) && c.validationRules.length > 0) {
-      setLocalRules(c.validationRules);
+      setLocalRules(cloneRules(c.validationRules));
       setRulesSaved(true);
     } else {
       setLocalRules(null);
@@ -111,6 +155,9 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setLoading(false);
 
     setResp(null);
+    invalidateComparison();
+    invalidateBaselineSaveUi();
+    invalidateValidation();
     setComparison(null);
     setComparisonContext(null);
     setValidationResult(null);
@@ -166,6 +213,9 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setLiveError("");
     setBaselineFeedback("");
     setResp(null);
+    invalidateComparison();
+    invalidateBaselineSaveUi();
+    invalidateValidation();
     setComparison(null);
     setComparisonContext(null);
     setValidationResult(null);
@@ -187,12 +237,16 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         parsed = null;
         isJson = false;
       }
+      invalidateValidation();
+      setValidationResult(null);
+      setValidationError("");
       setResp({
         ...d,
         parsed,
         isJson,
         url: requestUrl,
         endpointName: requestEndpointName,
+        responseId: requestSequence,
       });
     } catch (e) {
       if (
@@ -222,94 +276,153 @@ export function useLiveApi({ database, setStorage, setHistory }) {
 
   const saveAsBaseline = async () => {
     if (!resp || !resp.url) return;
-    setSaving(true);
-    setLiveError("");
-    setBaselineFeedback("");
     const responseUrl = resp.url.trim();
     const responseName =
       resp.endpointName || endpointName.trim() || responseUrl;
-    const entry = {
+    const normalizedResponseUrl = normalizeUrl(responseUrl);
+    const isSameUrl = Boolean(
+      liveBaseline?.url &&
+        normalizeUrl(liveBaseline.url) === normalizedResponseUrl,
+    );
+    const contractId = isSameUrl ? liveBaseline?.contractId || null : null;
+    const localId = isSameUrl ? liveBaseline?.id || null : null;
+    const existingId = database === "Database Connected" ? contractId : localId;
+    const existingContract = existingId
+      ? contracts.find((contract) => contract.id === existingId)
+      : null;
+
+    const snapshot = {
       name: responseName,
       url: responseUrl,
+      normalizedUrl: normalizedResponseUrl,
       body: resp.isJson ? resp.parsed : resp.body,
       status: resp.status,
       savedAt: new Date().toISOString(),
       isJson: resp.isJson,
+      isUpdate: isSameUrl,
+      contractId,
+      localId,
+      databaseMode: database,
+      existingValidationRules:
+        existingContract && Object.hasOwn(existingContract, "validationRules")
+          ? Array.isArray(existingContract.validationRules)
+            ? existingContract.validationRules.map((rule) =>
+                rule && typeof rule === "object" ? { ...rule } : rule,
+              )
+            : existingContract.validationRules
+          : undefined,
+      fallbackContracts: contracts,
     };
-    const isSameUrl = Boolean(
-      liveBaseline?.url &&
-        normalizeUrl(liveBaseline.url) === normalizeUrl(responseUrl),
-    );
 
-    try {
-      if (database === "Database Connected") {
-        // A selected contract only represents this endpoint while its URL still
-        // matches. Editing the URL creates a separate contract instead.
-        const contractId = isSameUrl ? liveBaseline?.contractId : null;
-        const { ok, data: d } = await saveContractBaselineApi({
-          contractId,
-          name: entry.name,
-          url: entry.url,
-          baseline: entry.body,
-          baselineStatus: entry.status,
-        });
-        if (!ok || !d.success || !d.contract?.id) {
-          throw new Error(d.error || "Baseline could not be saved.");
+    const isAtlasSave = snapshot.databaseMode === "Database Connected";
+
+    await runGuardedBaselineSave({
+      guard: baselineSaveGuard,
+      snapshot,
+      onSavingChange: (next, captured) => {
+        setSaving(next);
+        setSavingMode(next ? (captured.isUpdate ? "update" : "save") : null);
+        if (next) {
+          invalidateComparison();
+          setLiveError("");
+          setBaselineFeedback("");
         }
-        entry.contractId = d.contract.id;
-        entry.storage = "MongoDB Atlas";
-        // Merge the confirmed saved record immediately, retaining every other
-        // contract while a full backend refresh is in progress.
-        setContracts((current) => [
-          d.contract,
-          ...current.filter((contract) => contract.id !== d.contract.id),
-        ]);
-        setLiveBaseline({ ...entry, contractId: d.contract.id });
+      },
+      persist: async (captured) => {
+        if (captured.databaseMode === "Database Connected") {
+          // A selected contract only represents this endpoint while its URL
+          // still matches. Editing the URL creates a separate contract instead.
+          const { ok, data: d } = await saveContractBaselineApi({
+            contractId: captured.contractId,
+            name: captured.name,
+            url: captured.url,
+            baseline: captured.body,
+            baselineStatus: captured.status,
+          });
+          if (!ok || !d.success || !d.contract?.id) {
+            throw new Error(d.error || "Baseline could not be saved.");
+          }
+          return {
+            contract: d.contract,
+            contractId: d.contract.id,
+            id: d.contract.id,
+            storage: "MongoDB Atlas",
+          };
+        }
+
+        const latestLocal = safeContracts();
+        const existingLocal = captured.localId
+          ? latestLocal.find((contract) => contract.id === captured.localId)
+          : null;
+        const saved = buildLocalSavedContract({
+          snapshot: captured,
+          localId: captured.localId,
+          savedAt: captured.savedAt,
+          existingContract: existingLocal,
+        });
+        const baseList =
+          latestLocal.length > 0 ? latestLocal : captured.fallbackContracts;
+        const next = mergeContractRecord(baseList, saved, 20);
+        localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
+        return {
+          contract: saved,
+          contractId: null,
+          id: saved.id,
+          storage: "Local",
+        };
+      },
+      onPersist: (persisted, captured) => {
+        const maxItems =
+          captured.databaseMode === "Database Connected" ? undefined : 20;
+        setContracts((current) =>
+          mergeContractRecord(current, persisted.contract, maxItems),
+        );
+      },
+      onUiSuccess: (persisted, captured) => {
+        setLiveBaseline({
+          name: captured.name,
+          url: captured.url,
+          body: captured.body,
+          status: captured.status,
+          savedAt: captured.savedAt,
+          isJson: captured.isJson,
+          storage: persisted.storage,
+          contractId: persisted.contractId,
+          id: persisted.id,
+        });
         setComparison(null);
         setComparisonContext(null);
-        setBaselineFeedback(
-          isSameUrl
-            ? "Baseline updated in MongoDB Atlas."
-            : "Baseline saved to MongoDB Atlas.",
-        );
-        try {
-          const refreshedContracts = await refreshContractsList();
-          setContracts(refreshedContracts);
-        } catch {
-          setLiveError(
-            "Baseline saved, but the contract list could not be refreshed.",
+        if (captured.databaseMode === "Database Connected") {
+          setBaselineFeedback(
+            captured.isUpdate
+              ? `Baseline updated for "${captured.name}" in MongoDB Atlas.`
+              : `Baseline saved for "${captured.name}" to MongoDB Atlas.`,
+          );
+        } else {
+          setBaselineFeedback(
+            captured.isUpdate
+              ? `Baseline updated for "${captured.name}" in LocalStorage (Atlas unavailable).`
+              : `Baseline saved for "${captured.name}" to LocalStorage (Atlas unavailable).`,
           );
         }
-      } else {
-        entry.storage = "Local";
-        const localId = isSameUrl ? liveBaseline?.id : null;
-        const saved = {
-          id: localId || `local-${Date.now()}`,
-          ...entry,
-          baseline: entry.body,
-          updatedAt: entry.savedAt,
-        };
-        const next = [
-          saved,
-          ...contracts.filter((contract) => contract.id !== saved.id),
-        ].slice(0, 20);
-        localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
-        setContracts(next);
-        setLiveBaseline({ ...entry, id: saved.id });
-        setComparison(null);
-        setComparisonContext(null);
-        setBaselineFeedback(
-          isSameUrl
-            ? "Baseline updated in LocalStorage (Atlas unavailable)."
-            : "Baseline saved to LocalStorage (Atlas unavailable).",
+      },
+      refreshContracts: isAtlasSave ? () => refreshContractsList() : undefined,
+      onContractsRefreshed: (refreshedContracts) => {
+        setContracts(refreshedContracts);
+      },
+      onRefreshError: (_err, captured) => {
+        setLiveError(
+          `Baseline saved for "${captured.name}", but the contract list could not be refreshed.`,
         );
-      }
-    } catch (error) {
-      setBaselineFeedback("");
-      setLiveError(error.message || "Baseline could not be saved. Please retry.");
-    } finally {
-      setSaving(false);
-    }
+      },
+      onUiError: (error, captured) => {
+        setBaselineFeedback("");
+        setLiveError(
+          error.message ||
+            `Baseline could not be saved for "${captured.name}". Please retry.`,
+        );
+      },
+    });
   };
 
   const compareWithBaseline = async () => {
@@ -320,47 +433,94 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       );
       return;
     }
-    setLiveError("");
+
+    const capturedRules = Array.isArray(localRules)
+      ? localRules.map((rule) =>
+          rule && typeof rule === "object" ? { ...rule } : rule,
+        )
+      : null;
     const recordName = `Live API: ${resp.endpointName || endpointName.trim() || liveBaseline.name}`;
-    const payload = {
-      name: recordName,
-      source: "Live API comparison",
-      baseline: liveBaseline.body,
-      latest: resp.parsed,
-      validationRules: localRules || undefined,
+    const snapshot = {
+      contractId: liveBaseline.contractId || null,
+      databaseMode: database,
+      recordName,
+      payload: {
+        name: recordName,
+        source: "Live API comparison",
+        baseline: liveBaseline.body,
+        latest: resp.parsed,
+        validationRules: capturedRules || undefined,
+      },
+      context: {
+        baselineName: liveBaseline.name,
+        baselineUrl: liveBaseline.url,
+        responseUrl: resp.url,
+        baselineSavedAt: liveBaseline.savedAt || null,
+      },
     };
 
-    const nextContext = {
-      baselineName: liveBaseline.name,
-      baselineUrl: liveBaseline.url,
-      responseUrl: resp.url,
-      baselineSavedAt: liveBaseline.savedAt || null,
-    };
-
-    if (database === "Database Connected") {
-      try {
-        const { ok, data: d } = await createAtlasComparison(payload);
-        if (!ok || !d.success || !d.comparison?.result) {
-          setComparison(null);
-          setComparisonContext(null);
+    await runGuardedComparison({
+      guard: comparisonGuard,
+      snapshot,
+      onComparingChange: (next) => {
+        setComparing(next);
+        if (next) setLiveError("");
+      },
+      execute: async (captured) => {
+        if (captured.databaseMode === "Database Connected") {
+          const { ok, data: d } = await createAtlasComparison(captured.payload);
+          if (!ok || !d.success || !d.comparison?.result) {
+            throw new Error(d.error || "Comparison failed.");
+          }
+          return { result: d.comparison.result, comparison: d.comparison };
+        }
+        const { ok, data: d } = await compareStateless(captured.payload);
+        if (!ok || !d.success) {
           throw new Error(d.error || "Comparison failed.");
         }
-        const backendResult = d.comparison.result;
+        return { result: { changes: d.changes, summary: d.summary } };
+      },
+      onSuccess: (outcome, captured, isLatest) => {
+        const backendResult = outcome.result;
         setComparison(backendResult);
-        setComparisonContext(nextContext);
-        setHistory((items) => [d.comparison, ...items]);
-        if (liveBaseline.contractId) {
-          updateContractLastComparison(
-            liveBaseline.contractId,
-            backendResult,
-          ).catch(() => {
-            setLiveError(
-              "Comparison saved, but contract metadata could not be updated.",
-            );
-          });
+        setComparisonContext(captured.context);
+
+        if (captured.databaseMode === "Database Connected") {
+          setHistory((items) => [outcome.comparison, ...items]);
+          if (captured.contractId) {
+            updateContractLastComparison(
+              captured.contractId,
+              backendResult,
+            ).catch(() => {
+              if (isLatest()) {
+                setLiveError(
+                  "Comparison saved, but contract metadata could not be updated.",
+                );
+              }
+            });
+          }
+          return;
         }
-        return;
-      } catch (err) {
+
+        const record = {
+          id: `live-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          name: captured.recordName,
+          baseline: captured.payload.baseline,
+          latest: captured.payload.latest,
+          result: backendResult,
+          source: "Live API comparison",
+          timestamp: new Date().toISOString(),
+        };
+        setStorage("localStorage fallback");
+        setHistory((items) => [record, ...items].slice(0, 50));
+        if (captured.contractId) {
+          updateContractLastComparison(
+            captured.contractId,
+            backendResult,
+          ).catch(() => {});
+        }
+      },
+      onError: (err) => {
         setComparison(null);
         setComparisonContext(null);
         setLiveError(
@@ -368,46 +528,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
             ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
             : err.message || "Comparison failed.",
         );
-        return;
-      }
-    }
-
-    try {
-      const { ok, data: d } = await compareStateless(payload);
-      if (!ok || !d.success) {
-        setComparison(null);
-        setComparisonContext(null);
-        throw new Error(d.error || "Comparison failed.");
-      }
-      const backendResult = { changes: d.changes, summary: d.summary };
-      setComparison(backendResult);
-      setComparisonContext(nextContext);
-      const record = {
-        id: `live-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-        name: recordName,
-        baseline: liveBaseline.body,
-        latest: resp.parsed,
-        result: backendResult,
-        source: "Live API comparison",
-        timestamp: new Date().toISOString(),
-      };
-      setStorage("localStorage fallback");
-      setHistory((items) => [record, ...items].slice(0, 50));
-      if (liveBaseline.contractId) {
-        updateContractLastComparison(
-          liveBaseline.contractId,
-          backendResult,
-        ).catch(() => {});
-      }
-    } catch (err) {
-      setComparison(null);
-      setComparisonContext(null);
-      setLiveError(
-        err instanceof TypeError
-          ? "Backend server is unavailable. Start it with 'npm run dev' in the server directory."
-          : err.message || "Comparison failed.",
-      );
-    }
+      },
+    });
   };
 
   const loadContract = (c) => {
@@ -436,6 +558,9 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       isJson: true,
     });
     setResp(null);
+    invalidateComparison();
+    invalidateBaselineSaveUi();
+    invalidateValidation();
     setComparison(null);
     setComparisonContext(null);
     setLiveError("");
@@ -461,11 +586,16 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setContracts((items) => items.filter((x) => x.id !== c.id));
 
     if (liveBaseline?.contractId === c.id || liveBaseline?.id === c.id) {
+      invalidateComparison();
+      invalidateBaselineSaveUi();
+      invalidateValidation();
       setLiveBaseline(null);
       setComparison(null);
       setComparisonContext(null);
       setLocalRules(null);
       setRulesSaved(false);
+      setValidationResult(null);
+      setValidationError("");
       setBaselineFeedback("");
     }
   };
@@ -482,62 +612,188 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   // ── Contract Validator helpers ──────────────────────────────────────────
   const generateSchemaFromResp = async () => {
     if (!resp?.isJson) return;
-    try {
-      const d = await generateSchemaApi(resp.parsed);
-      if (d.success) {
-        setLocalRules(d.rules);
+    const snapshot = {
+      contractId: sameSelectedUrl ? liveBaseline?.contractId || null : null,
+      localId: sameSelectedUrl ? liveBaseline?.id || null : null,
+      url: resp.url,
+      responseId: resp.responseId ?? null,
+      body: resp.parsed,
+    };
+
+    await runGuardedSchemaGeneration({
+      guard: validationGuard,
+      snapshot,
+      onGeneratingChange: (next) => {
+        setGeneratingSchema(next);
+        if (next) setValidationError("");
+      },
+      execute: async (captured) => {
+        const d = await generateSchemaApi(captured.body);
+        if (!d.success) {
+          throw new Error(d.error || "Schema generation failed.");
+        }
+        return d.rules;
+      },
+      onSuccess: (rules) => {
+        setValidating(false);
+        setLocalRules(cloneRules(rules));
         setValidationResult(null);
         setRulesSaved(false);
         setValidationError("");
-      } else {
-        setValidationError(d.error || "Schema generation failed.");
-      }
-    } catch {
-      setValidationError("Backend unavailable. Schema generation failed.");
-    }
+      },
+      onError: (err) => {
+        setValidationError(
+          err instanceof TypeError
+            ? "Backend unavailable. Schema generation failed."
+            : err.message || "Schema generation failed.",
+        );
+      },
+    });
   };
 
   const runValidation = async () => {
     if (!resp?.isJson || !localRules) return;
-    setValidating(true);
-    setValidationError("");
-    try {
-      const d = await validateResponseApi(resp.parsed, localRules);
-      if (d.success) setValidationResult(d);
-      else setValidationError(d.error || "Validation failed.");
-    } catch {
-      setValidationError("Backend unavailable. Could not validate.");
-    }
-    setValidating(false);
+    const snapshot = {
+      contractId: sameSelectedUrl ? liveBaseline?.contractId || null : null,
+      localId: sameSelectedUrl ? liveBaseline?.id || null : null,
+      url: resp.url,
+      responseId: resp.responseId ?? null,
+      body: resp.parsed,
+      rules: cloneRules(localRules),
+    };
+
+    await runGuardedValidation({
+      guard: validationGuard,
+      snapshot,
+      onValidatingChange: (next) => {
+        setValidating(next);
+        if (next) {
+          setValidationError("");
+          setValidationResult(null);
+        }
+      },
+      execute: async (captured) => {
+        const d = await validateResponseApi(captured.body, captured.rules);
+        if (!d.success) {
+          throw new Error(d.error || "Validation failed.");
+        }
+        return d;
+      },
+      onSuccess: (result) => {
+        setValidationResult(result);
+        setValidationError("");
+      },
+      onError: (err) => {
+        setValidationResult(null);
+        setValidationError(
+          err instanceof TypeError
+            ? "Backend unavailable. Could not validate."
+            : err.message || "Validation failed.",
+        );
+      },
+    });
   };
 
   const saveRulesToContract = async () => {
-    if (!localRules || !liveBaseline?.contractId || !sameSelectedUrl) return;
-    setSavingRules(true);
-    try {
-      const d = await saveContractRulesApi(liveBaseline.contractId, localRules);
-      if (d.success) {
-        setRulesSaved(true);
+    if (!localRules || !sameSelectedUrl || !liveBaseline) return;
+    const isAtlasTarget = Boolean(
+      liveBaseline.contractId && database === "Database Connected",
+    );
+    const isLocalTarget = Boolean(
+      !liveBaseline.contractId && liveBaseline.id?.startsWith("local-"),
+    );
+    if (!isAtlasTarget && !isLocalTarget) return;
+
+    const snapshot = {
+      storageKind: isAtlasTarget ? "atlas" : "local",
+      contractId: isAtlasTarget ? liveBaseline.contractId : null,
+      localId: isLocalTarget ? liveBaseline.id : null,
+      url: liveBaseline.url,
+      rules: cloneRules(localRules),
+      fallbackContracts: contracts,
+    };
+
+    await runGuardedRuleSave({
+      guard: validationGuard,
+      snapshot,
+      onSavingChange: (next) => {
+        setSavingRules(next);
+        if (next) setValidationError("");
+      },
+      persist: async (captured) => {
+        if (captured.storageKind === "atlas") {
+          const d = await saveContractRulesApi(
+            captured.contractId,
+            captured.rules,
+          );
+          if (!d.success) {
+            throw new Error(d.error || "Rules could not be saved.");
+          }
+          return {
+            targetId: captured.contractId,
+            contract: d.contract?.id ? d.contract : null,
+            rules: captured.rules,
+          };
+        }
+
+        const latestLocal = safeContracts();
+        const baseList = latestLocal.some((c) => c.id === captured.localId)
+          ? latestLocal
+          : captured.fallbackContracts;
+        const saved = persistLocalContractRules({
+          contracts: baseList,
+          localId: captured.localId,
+          rules: captured.rules,
+        });
+        return {
+          targetId: captured.localId,
+          contract: saved.contract,
+          rules: captured.rules,
+        };
+      },
+      onPersist: (persisted) => {
         setContracts((cs) =>
           cs.map((c) =>
-            c.id === liveBaseline.contractId
-              ? { ...c, validationRules: localRules }
+            c.id === persisted.targetId
+              ? persisted.contract || {
+                  ...c,
+                  validationRules: cloneRules(persisted.rules),
+                }
               : c,
           ),
         );
-      } else {
-        setValidationError(d.error || "Rules could not be saved.");
-      }
-    } catch {
-      setValidationError("Backend unavailable. Rules could not be saved.");
-    }
-    setSavingRules(false);
+      },
+      onUiSuccess: () => {
+        setRulesSaved(true);
+        setValidationError("");
+      },
+      onUiError: (err) => {
+        setRulesSaved(false);
+        setValidationError(
+          err instanceof TypeError
+            ? "Backend unavailable. Rules could not be saved."
+            : err.message || "Rules could not be saved.",
+        );
+      },
+    });
+  };
+
+  const clearRules = () => {
+    invalidateValidation();
+    setLocalRules(null);
+    setRulesSaved(false);
+    setValidationResult(null);
+    setValidationError("");
   };
 
   const updateRule = (index, field, value) => {
+    invalidateComparison();
+    invalidateValidation();
     setLocalRules((prev) =>
       prev.map((r, i) => (i === index ? { ...r, [field]: value } : r)),
     );
+    setValidationResult(null);
+    setValidationError("");
     setRulesSaved(false);
   };
 
@@ -551,12 +807,14 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     liveBaseline,
     comparison,
     comparisonContext,
+    comparing,
     jsonCollapsed,
     setJsonCollapsed,
     headersOpen,
     setHeadersOpen,
     copied,
     saving,
+    savingMode,
     contracts,
     contractsLoading,
     contractsError,
@@ -567,11 +825,13 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     validationResult,
     setValidationResult,
     validating,
+    generatingSchema,
     validationError,
     savingRules,
     rulesSaved,
     localRules,
     setLocalRules,
+    clearRules,
     handleUrlChange,
     send,
     saveAsBaseline,

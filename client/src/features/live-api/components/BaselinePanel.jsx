@@ -5,6 +5,8 @@ export function BaselinePanel({
   liveBaseline,
   sameSelectedUrl,
   saving,
+  savingMode = null,
+  comparing = false,
   loading,
   baselineFeedback,
   rulesCount,
@@ -153,10 +155,13 @@ export function BaselinePanel({
             type="button"
             onClick={onSaveBaseline}
             disabled={saving || !resp.isJson}
+            aria-busy={saving}
             className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[#CCE85E] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
           >
             {saving
-              ? "Saving…"
+              ? savingMode === "update"
+                ? "Updating baseline..."
+                : "Saving baseline..."
               : sameSelectedUrl
                 ? "Update Baseline"
                 : "Save as Baseline"}
@@ -169,9 +174,11 @@ export function BaselinePanel({
               <button
                 type="button"
                 onClick={onCompareBaseline}
-                className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+                disabled={comparing}
+                aria-busy={comparing}
+                className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
               >
-                Compare with Baseline →
+                {comparing ? "Comparing..." : "Compare with Baseline →"}
               </button>
             )}
 
