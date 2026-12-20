@@ -20,6 +20,7 @@
 
 import { compareResponses } from "./comparison.js";
 import { validateResponse, validateRules } from "./contract-validator.js";
+import { hasStructuredBaseline } from "./url-identity.js";
 
 const CONCURRENCY = 1;
 
@@ -108,10 +109,13 @@ async function runEndpoint(contract, performRequest) {
   result.requestStatus = httpFailed ? "failed" : "passed";
 
   // ── Structural comparison ─────────────────────────────────────────────────
-  const hasBaseline = contract.baseline !== undefined && contract.baseline !== null;
+  const hasBaseline = hasStructuredBaseline(contract.baseline);
   result.hasBaseline = hasBaseline;
 
-  if (hasBaseline && result.isJson) {
+  if (!hasBaseline) {
+    result.structuralStatus = "skipped";
+    result.structuralSkipReason = "No approved baseline exists for this endpoint.";
+  } else if (result.isJson) {
     try {
       const cmp = compareResponses(contract.baseline, parsed, contract.validationRules);
       result.structuralChanges = cmp;
@@ -127,7 +131,7 @@ async function runEndpoint(contract, performRequest) {
       result.requestError = (result.requestError ? result.requestError + " " : "") +
         `Structural comparison failed: ${err.message}`;
     }
-  } else if (hasBaseline && !result.isJson) {
+  } else {
     result.structuralStatus = "skipped";
   }
 

@@ -13,14 +13,24 @@ const comparisonSchema = new mongoose.Schema({
 
 export const Comparison = mongoose.models.Comparison || mongoose.model("Comparison", comparisonSchema);
 
+export const ALLOWED_ENDPOINT_METHODS = Object.freeze(["GET"]);
+export const ALLOWED_ENDPOINT_STATUSES = Object.freeze(["active", "archived"]);
+
 const contractSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 140 },
   url: { type: String, required: true, trim: true, maxlength: 2048 },
-  baseline: { type: mongoose.Schema.Types.Mixed, required: true },
-  baselineStatus: { type: Number },
+  method: { type: String, enum: ALLOWED_ENDPOINT_METHODS, default: "GET" },
+  normalizedUrl: { type: String, trim: true, maxlength: 2048, default: "" },
+  description: { type: String, trim: true, maxlength: 500, default: "" },
+  status: { type: String, enum: ALLOWED_ENDPOINT_STATUSES, default: "active" },
+  baseline: { type: mongoose.Schema.Types.Mixed, default: null },
+  baselineStatus: { type: Number, default: null },
   validationRules: { type: mongoose.Schema.Types.Mixed, default: null },
   lastComparisonResult: { type: mongoose.Schema.Types.Mixed, default: null },
 }, { timestamps: true, versionKey: false });
+
+// Non-unique lookup index for grouping contracts by (method, normalizedUrl).
+contractSchema.index({ method: 1, normalizedUrl: 1 });
 
 export const Contract = mongoose.models.Contract || mongoose.model("Contract", contractSchema);
 

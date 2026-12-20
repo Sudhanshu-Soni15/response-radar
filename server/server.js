@@ -3,7 +3,20 @@ import cors from "cors";
 import dotenv from "dotenv";
 import mongoose from "mongoose";
 import { fileURLToPath } from "node:url";
-import { Comparison, Contract, Suite, SuiteRun, connectDatabase, disconnectDatabase, stopDatabaseRetry, isDatabaseConfigured, isDatabaseConnected } from "./db.js";
+import {
+  ALLOWED_ENDPOINT_METHODS,
+  ALLOWED_ENDPOINT_STATUSES,
+  Comparison,
+  Contract,
+  Suite,
+  SuiteRun,
+  connectDatabase,
+  disconnectDatabase,
+  stopDatabaseRetry,
+  isDatabaseConfigured,
+  isDatabaseConnected,
+} from "./db.js";
+import { hasStructuredBaseline, normalizeEndpointUrl } from "./url-identity.js";
 import { compareResponses, parseJson } from "./comparison.js";
 import { executeLiveRequest } from "./live-request.js";
 import { analyzePerformanceMeasurements } from "./performance-analytics.js";
@@ -115,12 +128,59 @@ const serializeComparison = (item) => ({
   result: item.result, source: item.source, timestamp: item.createdAt,
 });
 
-const serializeContract = (item) => ({
-  id: String(item._id), name: item.name, url: item.url, baseline: item.baseline,
-  baselineStatus: item.baselineStatus, validationRules: item.validationRules ?? null,
-  lastComparisonResult: item.lastComparisonResult,
-  createdAt: item.createdAt, updatedAt: item.updatedAt,
-});
+function validateEndpointMetadata({ method, description, status } = {}) {
+  const result = {};
+  if (method !== undefined) {
+    if (typeof method !== "string" || !ALLOWED_ENDPOINT_METHODS.includes(method.trim().toUpperCase())) {
+      throw new Error(`Unsupported HTTP method "${String(method)}". Only GET is currently supported.`);
+    }
+    if (method.trim() !== method.trim().toUpperCase()) {
+      result.method = method.trim().toUpperCase();
+    } else {
+      result.method = method.trim();
+    }
+  }
+  if (description !== undefined) {
+    if (typeof description !== "string") {
+      throw new Error("Endpoint description must be a string.");
+    }
+    const trimmed = description.trim();
+    if (trimmed.length > 500) {
+      throw new Error("Endpoint description must be 500 characters or fewer.");
+    }
+    result.description = trimmed;
+  }
+  if (status !== undefined) {
+    if (typeof status !== "string" || !ALLOWED_ENDPOINT_STATUSES.includes(status.trim())) {
+      throw new Error(`Invalid endpoint status "${String(status)}". Allowed: ${ALLOWED_ENDPOINT_STATUSES.join(", ")}.`);
+    }
+    result.status = status.trim();
+  }
+  return result;
+}
+
+const serializeContract = (item) => {
+  const id = String(item._id);
+  const baseline = item.baseline === undefined ? null : item.baseline;
+  const hasBaseline = hasStructuredBaseline(baseline);
+  return {
+    id,
+    endpointId: id,
+    name: item.name,
+    url: item.url,
+    method: item.method || "GET",
+    normalizedUrl: item.normalizedUrl || normalizeEndpointUrl(item.url),
+    description: typeof item.description === "string" ? item.description : "",
+    status: item.status || "active",
+    hasBaseline,
+    baseline,
+    baselineStatus: hasBaseline ? (item.baselineStatus ?? null) : null,
+    validationRules: item.validationRules ?? null,
+    lastComparisonResult: item.lastComparisonResult ?? null,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+  };
+};
 
 export function createApp({ model = Comparison, contractModel = Contract, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
   const app = express();
@@ -189,21 +249,57 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
 
   app.post("/api/contracts", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
-    const { name, url, baseline, baselineStatus, validationRules } = req.body ?? {};
-    if (!name || !url || baseline === undefined) return res.status(400).json({ success: false, error: "Name, URL, and baseline are required." });
+    const { name, url, baseline, baselineStatus, validationRules, method, description, status } = req.body ?? {};
+    if (typeof name !== "string" || !name.trim() || typeof url !== "string" || !url.trim()) {
+      return res.status(400).json({ success: false, error: "Name and URL are required." });
+    }
+    let metadata;
+    try {
+      metadata = validateEndpointMetadata({ method, description, status });
+    } catch (error) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    if (baseline !== undefined && baseline !== null && !hasStructuredBaseline(baseline)) {
+      return res.status(400).json({ success: false, error: "Baseline must be a JSON object or array." });
+    }
     if (validationRules !== undefined && validationRules !== null) {
       const check = validateRules(validationRules);
       if (!check.valid) return res.status(400).json({ success: false, error: `Invalid validationRules: ${check.errors.join(" ")}` });
     }
-    try { const contract = await contractModel.create({ name, url, baseline, baselineStatus, validationRules: validationRules ?? null }); return res.status(201).json({ success: true, contract: serializeContract(contract) }); }
-    catch (error) { return res.status(400).json({ success: false, error: error.message || "Contract could not be created." }); }
+    const trimmedUrl = url.trim();
+    const hasApprovedBaseline = hasStructuredBaseline(baseline);
+    try {
+      const contract = await contractModel.create({
+        name: name.trim(),
+        url: trimmedUrl,
+        method: metadata.method ?? "GET",
+        normalizedUrl: normalizeEndpointUrl(trimmedUrl),
+        description: metadata.description ?? "",
+        status: metadata.status ?? "active",
+        baseline: hasApprovedBaseline ? baseline : null,
+        baselineStatus: hasApprovedBaseline ? (baselineStatus ?? null) : null,
+        validationRules: validationRules ?? null,
+      });
+      return res.status(201).json({ success: true, contract: serializeContract(contract) });
+    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Contract could not be created." }); }
   });
 
   app.put("/api/contracts/:id", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
     try {
       const update = {};
-      if (req.body?.baseline !== undefined) update.baseline = req.body.baseline;
+      const metadata = validateEndpointMetadata({
+        method: req.body?.method,
+        description: req.body?.description,
+        status: req.body?.status,
+      });
+      Object.assign(update, metadata);
+      if (req.body?.baseline !== undefined) {
+        if (req.body.baseline !== null && !hasStructuredBaseline(req.body.baseline)) {
+          return res.status(400).json({ success: false, error: "Baseline must be a JSON object or array." });
+        }
+        update.baseline = req.body.baseline;
+      }
       if (req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
       if (req.body?.name) update.name = req.body.name;
       if (req.body?.validationRules !== undefined) {
@@ -215,7 +311,13 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
       const contract = await contractModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
       return res.json({ success: true, contract: serializeContract(contract) });
-    } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Contract could not be updated." }); }
+    } catch (error) {
+      if (error.name === "CastError") return res.status(400).json({ success: false, error: "Invalid contract ID." });
+      if (error.message && /Unsupported HTTP method|Endpoint description|Invalid endpoint status/.test(error.message)) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+      return res.status(500).json({ success: false, error: "Contract could not be updated." });
+    }
   });
 
   app.post("/api/contracts/:id/validate", async (req, res) => {
@@ -225,6 +327,9 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     try {
       const contract = await contractModel.findById(req.params.id).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      if (!hasStructuredBaseline(contract.baseline)) {
+        return res.status(400).json({ success: false, error: "No approved baseline exists for this endpoint." });
+      }
       const rules = Array.isArray(contract.validationRules) ? contract.validationRules : [];
       const result = validateResponse(response, rules);
       return res.json({ success: true, contractName: contract.name, ...result });
