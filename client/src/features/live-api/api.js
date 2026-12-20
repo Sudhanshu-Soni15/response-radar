@@ -1,9 +1,10 @@
 import { API_URL } from "../../services/apiClient";
+import { parseApiResponse } from "../../services/safeJsonResponse";
 
 export async function fetchContracts() {
   const response = await fetch(`${API_URL}/api/contracts`);
-  const data = await response.json();
-  if (!response.ok) {
+  const { ok, data } = await parseApiResponse(response);
+  if (!ok) {
     throw new Error(data.error || "Could not load contracts");
   }
   return data;
@@ -16,8 +17,8 @@ export async function executeLiveRequest(url, signal) {
     body: JSON.stringify({ url }),
     signal,
   });
-  const d = await r.json();
-  return { ok: r.ok, data: d };
+  const { ok, data, status, statusText } = await parseApiResponse(r);
+  return { ok, data, status, statusText };
 }
 
 export async function saveContractBaselineApi({
@@ -41,19 +42,15 @@ export async function saveContractBaselineApi({
       baselineStatus,
     }),
   });
-  const d = await r.json();
-  return { ok: r.ok, data: d };
+  const { ok, data, status, statusText } = await parseApiResponse(r);
+  return { ok, data, status, statusText };
 }
 
 export async function refreshContractsList() {
   const listResponse = await fetch(`${API_URL}/api/contracts`);
-  const listData = await listResponse.json();
-  if (
-    !listResponse.ok ||
-    !listData.success ||
-    !Array.isArray(listData.contracts)
-  ) {
-    throw new Error("Contract list refresh failed");
+  const { ok, data: listData } = await parseApiResponse(listResponse);
+  if (!ok || !listData.success || !Array.isArray(listData.contracts)) {
+    throw new Error(listData.error || "Contract list refresh failed");
   }
   return listData.contracts;
 }
@@ -70,8 +67,9 @@ export async function deleteContractApi(contractId) {
   const response = await fetch(`${API_URL}/api/contracts/${contractId}`, {
     method: "DELETE",
   });
-  if (!response.ok) {
-    throw new Error("Atlas deletion failed");
+  const { ok, data } = await parseApiResponse(response);
+  if (!ok) {
+    throw new Error(data.error || "Atlas deletion failed");
   }
 }
 
@@ -81,7 +79,8 @@ export async function generateSchemaApi(sample) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sample }),
   });
-  return r.json();
+  const { data } = await parseApiResponse(r);
+  return data;
 }
 
 export async function validateResponseApi(response, rules) {
@@ -90,7 +89,8 @@ export async function validateResponseApi(response, rules) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ response, rules }),
   });
-  return r.json();
+  const { data } = await parseApiResponse(r);
+  return data;
 }
 
 export async function saveContractRulesApi(contractId, validationRules) {
@@ -99,5 +99,6 @@ export async function saveContractRulesApi(contractId, validationRules) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ validationRules }),
   });
-  return r.json();
+  const { data } = await parseApiResponse(r);
+  return data;
 }

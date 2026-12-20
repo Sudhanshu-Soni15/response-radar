@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { isHttp2xx } from "../responseClassification";
 
 const TYPE_OPTIONS = [
   "string",
@@ -143,6 +144,7 @@ export function ContractValidator({
   canPersistRules,
   atlasContractOffline = false,
   database,
+  responseStatus = null,
   onGenerate,
   onValidate,
   onSaveRules,
@@ -500,6 +502,18 @@ export function ContractValidator({
               Dismiss result
             </button>
           </div>
+
+          {/* Separate HTTP status notice when non-2xx passes/fails validation */}
+          {typeof responseStatus === "number" && !isHttp2xx(responseStatus) && (
+            <div
+              role="alert"
+              className="rounded-[6px] border border-[#B84531]/50 bg-[#F2765B]/15 px-5 py-3.5 text-[13.5px] leading-[1.5] text-[#7D2212]"
+            >
+              <strong>Target returned HTTP {responseStatus} (non-2xx).</strong>{" "}
+              Rule validation inspects the JSON payload only and does not
+              indicate an overall successful API response.
+            </div>
+          )}
 
           {/* Overall Verdict Banner */}
           <div

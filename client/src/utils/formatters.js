@@ -11,15 +11,18 @@ export const titleFor = () => `Response comparison · ${formatDate(new Date())}`
 export function normalizeUrl(value) {
   if (!value || typeof value !== "string") return "";
   const trimmed = value.trim();
+  if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    let href = parsed.href;
-    if (href.endsWith("/") && parsed.pathname.length > 1) {
-      href = href.slice(0, -1);
-    }
-    return href;
+    // Fragments are never transmitted in HTTP GET requests, so they do not
+    // distinguish endpoint identity.
+    parsed.hash = "";
+    // Preserve non-root pathname trailing slashes and query parameters verbatim
+    // because HTTP routers may treat /users and /users/ as distinct endpoints.
+    // The standard URL parser already canonicalizes root URLs to "/".
+    return parsed.href;
   } catch {
-    return trimmed.replace(/\/+$/, "");
+    return trimmed;
   }
 }
 

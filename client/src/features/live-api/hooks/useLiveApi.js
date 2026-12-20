@@ -24,6 +24,11 @@ import {
 } from "./baselineSaveGuard";
 import { createComparisonGuard, runGuardedComparison } from "./comparisonGuard";
 import {
+  classifyResponseBody,
+  isHttp2xx,
+  isStructuredJsonValue,
+} from "../responseClassification";
+import {
   cloneRules,
   createValidationGuard,
   persistLocalContractRules,
@@ -185,7 +190,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
           : database === "Database Connected"
             ? "MongoDB Atlas"
             : "Local",
-        isJson: true,
+        isJson: isStructuredJsonValue(matchingContract.baseline),
+        isStructuredJson: isStructuredJsonValue(matchingContract.baseline),
       });
       loadValidationRulesFromContract(matchingContract);
     } else {
@@ -227,23 +233,13 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       );
       if (requestSequence !== liveRequestSequence.current) return;
       if (!ok) throw new Error(d.error || "Request failed.");
-      let parsed = null;
-      let isJson = false;
-      try {
-        parsed = JSON.parse(d.body);
-        isJson = true;
-      } catch {
-        // A non-JSON response is displayed as plain text.
-        parsed = null;
-        isJson = false;
-      }
+      const classification = classifyResponseBody(d.body, d.contentType);
       invalidateValidation();
       setValidationResult(null);
       setValidationError("");
       setResp({
         ...d,
-        parsed,
-        isJson,
+        ...classification,
         url: requestUrl,
         endpointName: requestEndpointName,
         responseId: requestSequence,
@@ -274,8 +270,15 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       normalizeUrl(liveBaseline.url) === normalizeUrl(resp.url),
   );
 
-  const saveAsBaseline = async () => {
-    if (!resp || !resp.url) return;
+  const saveAsBaseline = async ({ confirmNon2xx = false } = {}) => {
+    if (!resp || !resp.url || !resp.isStructuredJson) return;
+    if (
+      typeof resp.status === "number" &&
+      !isHttp2xx(resp.status) &&
+      !confirmNon2xx
+    ) {
+      return;
+    }
     const responseUrl = resp.url.trim();
     const responseName =
       resp.endpointName || endpointName.trim() || responseUrl;
@@ -295,10 +298,11 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       name: responseName,
       url: responseUrl,
       normalizedUrl: normalizedResponseUrl,
-      body: resp.isJson ? resp.parsed : resp.body,
+      body: resp.parsed,
       status: resp.status,
       savedAt: new Date().toISOString(),
       isJson: resp.isJson,
+      isStructuredJson: resp.isStructuredJson,
       isUpdate: isSameUrl,
       contractId,
       localId,
@@ -386,6 +390,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
           status: captured.status,
           savedAt: captured.savedAt,
           isJson: captured.isJson,
+          isStructuredJson: captured.isStructuredJson,
           storage: persisted.storage,
           contractId: persisted.contractId,
           id: persisted.id,
@@ -426,7 +431,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   };
 
   const compareWithBaseline = async () => {
-    if (!liveBaseline?.isJson || !resp?.isJson) return;
+    if (!liveBaseline?.isStructuredJson || !resp?.isStructuredJson) return;
     if (normalizeUrl(liveBaseline.url) !== normalizeUrl(resp.url)) {
       setLiveError(
         "Cannot compare: selected baseline belongs to a different URL than the response.",
@@ -456,6 +461,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         baselineUrl: liveBaseline.url,
         responseUrl: resp.url,
         baselineSavedAt: liveBaseline.savedAt || null,
+        baselineStatus: liveBaseline.status ?? null,
+        responseStatus: resp.status ?? null,
       },
     };
 
@@ -555,7 +562,8 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         : database === "Database Connected"
           ? "MongoDB Atlas"
           : "Local",
-      isJson: true,
+      isJson: isStructuredJsonValue(c.baseline),
+      isStructuredJson: isStructuredJsonValue(c.baseline),
     });
     setResp(null);
     invalidateComparison();
@@ -611,7 +619,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
 
   // ── Contract Validator helpers ──────────────────────────────────────────
   const generateSchemaFromResp = async () => {
-    if (!resp?.isJson) return;
+    if (!resp?.isStructuredJson) return;
     const snapshot = {
       contractId: sameSelectedUrl ? liveBaseline?.contractId || null : null,
       localId: sameSelectedUrl ? liveBaseline?.id || null : null,
@@ -652,7 +660,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   };
 
   const runValidation = async () => {
-    if (!resp?.isJson || !localRules) return;
+    if (!resp?.isStructuredJson || !localRules) return;
     const snapshot = {
       contractId: sameSelectedUrl ? liveBaseline?.contractId || null : null,
       localId: sameSelectedUrl ? liveBaseline?.id || null : null,

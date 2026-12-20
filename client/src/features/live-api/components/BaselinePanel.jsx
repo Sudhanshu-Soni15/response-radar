@@ -1,4 +1,9 @@
+import { useState } from "react";
 import { formatDate, normalizeUrl } from "../../../utils/formatters";
+import {
+  compareHttpStatus,
+  getOperationEligibility,
+} from "../responseClassification";
 
 export function BaselinePanel({
   resp,
@@ -14,11 +19,40 @@ export function BaselinePanel({
   onFetchAgain,
   onCompareBaseline,
 }) {
+  const [confirmState, setConfirmState] = useState(null);
   const hasUrlMismatch = Boolean(
     resp?.url &&
       liveBaseline?.url &&
       normalizeUrl(liveBaseline.url) !== normalizeUrl(resp.url),
   );
+  const eligibility = getOperationEligibility({
+    resp,
+    liveBaseline,
+    sameSelectedUrl,
+  });
+  const statusInfo = compareHttpStatus(liveBaseline?.status, resp?.status);
+  const respKey = resp?.responseId ?? resp?.url ?? null;
+  const confirmingNon2xx = Boolean(
+    eligibility.requiresNon2xxConfirmation &&
+      !saving &&
+      respKey !== null &&
+      confirmState?.respKey === respKey,
+  );
+
+  const handleSaveClick = () => {
+    if (!eligibility.canSaveBaseline) return;
+    if (eligibility.requiresNon2xxConfirmation) {
+      setConfirmState({ respKey });
+      return;
+    }
+    setConfirmState(null);
+    onSaveBaseline();
+  };
+
+  const handleConfirmNon2xxSave = () => {
+    setConfirmState(null);
+    onSaveBaseline({ confirmNon2xx: true });
+  };
 
   return (
     <aside
@@ -151,35 +185,101 @@ export function BaselinePanel({
 
       {resp && (
         <div className="space-y-2.5 border-t border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/55 px-5 py-4">
-          <button
-            type="button"
-            onClick={onSaveBaseline}
-            disabled={saving || !resp.isJson}
-            aria-busy={saving}
-            className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[#CCE85E] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
-          >
-            {saving
-              ? savingMode === "update"
-                ? "Updating baseline..."
-                : "Saving baseline..."
-              : sameSelectedUrl
-                ? "Update Baseline"
-                : "Save as Baseline"}
-          </button>
+          {statusInfo.hasCurrentStatus && (
+            <div
+              role="status"
+              className={`rounded-[4px] border px-3 py-2 font-mono text-[12px] leading-[1.45] ${
+                !statusInfo.currentIs2xx
+                  ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
+                  : statusInfo.statusChanged && sameSelectedUrl
+                    ? "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]"
+                    : "border-[#C8C9BE] bg-[var(--rr-surface)] text-[#4E5751]"
+              }`}
+            >
+              <span className="font-semibold">
+                Target HTTP {statusInfo.currentStatus} ({statusInfo.category})
+              </span>
+              {sameSelectedUrl && statusInfo.hasBaselineStatus && (
+                <span className="block">
+                  Baseline HTTP {statusInfo.baselineStatus} (
+                  {statusInfo.baselineIs2xx ? "2xx" : "non-2xx"})
+                  {statusInfo.statusChanged
+                    ? ` · Changed (${statusInfo.baselineStatus} → ${statusInfo.currentStatus})`
+                    : " · Status unchanged"}
+                </span>
+              )}
+            </div>
+          )}
 
-          {liveBaseline &&
-            resp.isJson &&
-            liveBaseline.isJson &&
-            sameSelectedUrl && (
-              <button
-                type="button"
-                onClick={onCompareBaseline}
-                disabled={comparing}
-                aria-busy={comparing}
-                className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
-              >
-                {comparing ? "Comparing..." : "Compare with Baseline →"}
-              </button>
+          {eligibility.baselineSaveDisabledReason && (
+            <p className="rounded-[4px] border border-[#C8C9BE] bg-[var(--rr-surface)] px-3 py-2 text-[12.5px] leading-[1.45] text-[#4E5751]">
+              {eligibility.baselineSaveDisabledReason}
+            </p>
+          )}
+
+          {confirmingNon2xx ? (
+            <div
+              role="alertdialog"
+              aria-label="Confirm non-2xx baseline save"
+              className="space-y-2.5 rounded-[4px] border border-[#B84531]/55 bg-[#F2765B]/15 p-3"
+            >
+              <p className="text-[12.5px] font-medium leading-[1.45] text-[#7D2212]">
+                This response returned <strong>HTTP {resp.status}</strong>{" "}
+                (non-2xx). Save this error response as the baseline?
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmNon2xxSave}
+                  disabled={saving}
+                  className="inline-flex min-h-[36px] flex-1 items-center justify-center rounded-[4px] border border-[#8F2916] bg-[#B84531] px-3 py-1.5 text-[12.5px] font-semibold text-[#FAF9F3] transition hover:bg-[#9D3725] disabled:opacity-50"
+                >
+                  Confirm Save (HTTP {resp.status})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState(null)}
+                  className="inline-flex min-h-[36px] items-center justify-center rounded-[4px] border border-[#BFC2B6] bg-[var(--rr-surface)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[var(--rr-sunken)]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={handleSaveClick}
+              disabled={saving || !eligibility.canSaveBaseline}
+              aria-busy={saving}
+              className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-graphite)] transition hover:bg-[#CCE85E] disabled:cursor-not-allowed disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+            >
+              {saving
+                ? savingMode === "update"
+                  ? "Updating baseline..."
+                  : "Saving baseline..."
+                : sameSelectedUrl
+                  ? "Update Baseline"
+                  : "Save as Baseline"}
+            </button>
+          )}
+
+          {eligibility.canCompareWithBaseline && (
+            <button
+              type="button"
+              onClick={onCompareBaseline}
+              disabled={comparing}
+              aria-busy={comparing}
+              className="inline-flex min-h-[42px] w-full items-center justify-center rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-graphite)] px-4 py-2 text-[13px] font-semibold text-[var(--rr-radar-lime)] transition hover:bg-[var(--rr-graphite-secondary)] disabled:cursor-not-allowed disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--rr-graphite)] sm:text-[14px]"
+            >
+              {comparing ? "Comparing..." : "Compare with Baseline →"}
+            </button>
+          )}
+
+          {eligibility.compareDisabledReason &&
+            eligibility.canSaveBaseline && (
+              <p className="rounded-[4px] border border-[#D97706]/50 bg-[#FEF3C7] px-3 py-2 text-[12.5px] leading-[1.45] text-[#78350F]">
+                {eligibility.compareDisabledReason}
+              </p>
             )}
 
           <button

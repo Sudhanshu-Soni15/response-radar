@@ -1,9 +1,15 @@
+import { useState } from "react";
 import { formatByteSize } from "../../../utils/formatters";
+import {
+  classifyResponseBody,
+  isHttp2xx,
+  resolveResponseDisplay,
+} from "../responseClassification";
 
 function getHttpStatusStyle(status) {
-  if (status >= 200 && status < 300) {
+  if (isHttp2xx(status)) {
     return {
-      label: "Success",
+      label: "2xx",
       pill: "border-[#96B332] bg-[#EEF5D3] text-[#2B3D05]",
       dot: "rounded-full bg-[#3D520A]",
       isError: false,
@@ -11,18 +17,33 @@ function getHttpStatusStyle(status) {
   }
   if (status >= 300 && status < 400) {
     return {
-      label: "Redirect",
+      label: "non-2xx (3xx)",
       pill: "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]",
       dot: "rounded-[2px] bg-[#D97706]",
       isError: false,
     };
   }
   return {
-    label: "HTTP Error",
+    label: "non-2xx",
     pill: "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]",
     dot: "rotate-45 bg-[#B84531]",
     isError: true,
   };
+}
+
+function getBodyTabLabel(bodyKind) {
+  switch (bodyKind) {
+    case "structured-json":
+      return "Body (JSON)";
+    case "json-primitive":
+      return "Body (JSON primitive)";
+    case "malformed-json":
+      return "Body (Malformed JSON)";
+    case "empty":
+      return "Body (Empty)";
+    default:
+      return "Body (Text)";
+  }
 }
 
 export function ResponseViewer({
@@ -34,14 +55,33 @@ export function ResponseViewer({
   headersOpen,
   onSelectTab,
 }) {
+  const [viewState, setViewState] = useState(null);
   if (!resp) return null;
 
+  const classification = resp.bodyKind
+    ? resp
+    : classifyResponseBody(resp.body, resp.contentType);
+  const { bodyKind, contentTypeMismatch, parseError } = classification;
+  const isStructuredJson = Boolean(classification.isStructuredJson);
+  const respKey = resp.responseId ?? resp.url ?? null;
+  const activeViewMode =
+    isStructuredJson && respKey !== null && viewState?.respKey === respKey
+      ? viewState.mode
+      : "pretty";
+  const display = resolveResponseDisplay({
+    classification: {
+      ...classification,
+      rawBody:
+        typeof classification.rawBody === "string"
+          ? classification.rawBody
+          : resp.body,
+    },
+    viewMode: activeViewMode,
+  });
   const statusMeta = getHttpStatusStyle(resp.status);
   const headerEntries = Object.entries(resp.headers || {});
   const contentTypeShort = (resp.contentType || "unknown").split(";")[0];
-  const bodyText = resp.isJson
-    ? JSON.stringify(resp.parsed, null, 2)
-    : resp.body;
+  const bodyText = display.text;
 
   return (
     <section
@@ -76,7 +116,7 @@ export function ResponseViewer({
               />
               <span>
                 HTTP {resp.status}
-                {resp.statusText ? ` ${resp.statusText}` : ""}
+                {resp.statusText ? ` ${resp.statusText}` : ""} · {statusMeta.label}
               </span>
             </span>
 
@@ -109,13 +149,56 @@ export function ResponseViewer({
         </div>
       )}
 
-      {!resp.isJson && (
+      {bodyKind === "empty" && (
+        <div
+          role="status"
+          className="border-b border-[#34423E] bg-[#1E2825] px-4 py-2.5 font-mono text-[12px] leading-[1.45] text-[#DCE2DD] sm:px-5"
+        >
+          Empty response body — nothing to save as a baseline, compare, or
+          validate.
+        </div>
+      )}
+
+      {bodyKind === "json-primitive" && (
         <div
           role="status"
           className="border-b border-[#D97706]/40 bg-[#2A2213] px-4 py-2.5 font-mono text-[12px] leading-[1.45] text-[#FDE68A] sm:px-5"
         >
-          Non-JSON response ({contentTypeShort}) — structural comparison and JSON
-          contract validation require a valid JSON payload.
+          Valid JSON primitive — baseline saving, structural comparison, and
+          contract validation require a JSON object or array.
+          {contentTypeMismatch ? ` (Content-Type: ${contentTypeShort})` : ""}
+        </div>
+      )}
+
+      {bodyKind === "malformed-json" && (
+        <div
+          role="status"
+          className="border-b border-[#F2765B]/40 bg-[#2C1814] px-4 py-2.5 font-mono text-[12px] leading-[1.45] text-[#FFD7CE] sm:px-5"
+        >
+          Malformed JSON ({contentTypeShort}) — body could not be parsed as
+          valid JSON{parseError ? `: ${parseError}` : "."} Baseline saving,
+          comparison, and validation are disabled.
+        </div>
+      )}
+
+      {bodyKind === "non-json" && (
+        <div
+          role="status"
+          className="border-b border-[#34423E] bg-[#1E2825] px-4 py-2.5 font-mono text-[12px] leading-[1.45] text-[#DCE2DD] sm:px-5"
+        >
+          Non-JSON content ({contentTypeShort}) — displayed as raw text.
+          Structural comparison and JSON contract validation require a JSON
+          object or array.
+        </div>
+      )}
+
+      {bodyKind === "structured-json" && contentTypeMismatch && (
+        <div
+          role="status"
+          className="border-b border-[#D97706]/40 bg-[#2A2213] px-4 py-2.5 font-mono text-[12px] leading-[1.45] text-[#FDE68A] sm:px-5"
+        >
+          Valid JSON object/array detected, though Content-Type is{" "}
+          {contentTypeShort}.
         </div>
       )}
 
@@ -133,7 +216,7 @@ export function ResponseViewer({
                 : "border border-transparent text-[#B8C0BA] hover:bg-[#242E2B] hover:text-[#FAF9F3]"
             }`}
           >
-            Body {resp.isJson ? "(JSON)" : "(Text)"}
+            {getBodyTabLabel(bodyKind)}
           </button>
           <button
             type="button"
@@ -152,7 +235,39 @@ export function ResponseViewer({
 
         {!headersOpen && (
           <div className="flex items-center gap-2">
-            {resp.isJson && (
+            {display.supportsToggle && (
+              <div
+                role="group"
+                aria-label="JSON body format"
+                className="inline-flex overflow-hidden rounded-[4px] border border-[#3B4A45] bg-[#17211F] font-mono text-[12px]"
+              >
+                <button
+                  type="button"
+                  aria-pressed={activeViewMode === "pretty"}
+                  onClick={() => setViewState({ respKey, mode: "pretty" })}
+                  className={`px-2.5 py-1 transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--rr-radar-lime)] ${
+                    activeViewMode === "pretty"
+                      ? "bg-[var(--rr-radar-lime)] font-semibold text-[var(--rr-graphite)]"
+                      : "text-[#B8C0BA] hover:bg-[#242E2B] hover:text-[#FAF9F3]"
+                  }`}
+                >
+                  Pretty
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeViewMode === "raw"}
+                  onClick={() => setViewState({ respKey, mode: "raw" })}
+                  className={`border-l border-[#3B4A45] px-2.5 py-1 transition focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--rr-radar-lime)] ${
+                    activeViewMode === "raw"
+                      ? "bg-[var(--rr-radar-lime)] font-semibold text-[var(--rr-graphite)]"
+                      : "text-[#B8C0BA] hover:bg-[#242E2B] hover:text-[#FAF9F3]"
+                  }`}
+                >
+                  Raw
+                </button>
+              </div>
+            )}
+            {isStructuredJson && (
               <button
                 type="button"
                 onClick={onToggleCollapse}
@@ -180,7 +295,7 @@ export function ResponseViewer({
       {!headersOpen ? (
         <div role="tabpanel" aria-label="Response body">
           <pre
-            className={`overflow-auto bg-[#17211F] px-4 py-4 font-mono text-[13px] leading-[1.6] text-[#F0EFE7] sm:px-5 sm:text-[13.5px] ${
+            className={`overflow-auto whitespace-pre bg-[#17211F] px-4 py-4 font-mono text-[13px] leading-[1.6] text-[#F0EFE7] sm:px-5 sm:text-[13.5px] ${
               jsonCollapsed ? "max-h-32" : "max-h-[440px]"
             }`}
           >

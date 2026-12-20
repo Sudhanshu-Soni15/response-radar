@@ -123,7 +123,7 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
       />
 
       {/* Contract Validation: dedicated full-width section */}
-      {resp?.isJson && (
+      {resp?.isStructuredJson && (
         <section aria-label="Contract validation" className="space-y-4">
           <div className="flex flex-wrap items-end justify-between gap-3 border-t border-[var(--rr-border)] pt-6">
             <div>
@@ -177,6 +177,7 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
                 canPersistRules={canPersistRules}
                 atlasContractOffline={atlasContractOffline}
                 database={database}
+                responseStatus={resp.status}
                 onGenerate={generateSchemaFromResp}
                 onValidate={runValidation}
                 onSaveRules={saveRulesToContract}

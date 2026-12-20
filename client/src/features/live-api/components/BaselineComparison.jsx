@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { formatDate } from "../../../utils/formatters";
+import { compareHttpStatus } from "../responseClassification";
 
 function formatSavedTimestamp(value) {
   if (!value) return null;
@@ -63,6 +64,10 @@ export function BaselineComparison({ comparison, comparisonContext = null }) {
   const added = comparison.summary?.added ?? 0;
   const unchanged = Boolean(comparison.summary?.unchanged);
   const savedAtText = formatSavedTimestamp(comparisonContext?.baselineSavedAt);
+  const statusInfo = compareHttpStatus(
+    comparisonContext?.baselineStatus,
+    comparisonContext?.responseStatus,
+  );
 
   return (
     <section aria-label="Baseline comparison results" className="space-y-4">
@@ -124,7 +129,52 @@ export function BaselineComparison({ comparison, comparisonContext = null }) {
               {comparisonContext.responseUrl || "—"}
             </dd>
           </div>
+          {(statusInfo.hasBaselineStatus || statusInfo.hasCurrentStatus) && (
+            <div className="col-span-1 min-w-0 border-t border-[var(--rr-border)] pt-3 sm:col-span-2 lg:col-span-4">
+              <dt className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                HTTP status signal (independent of structural drift)
+              </dt>
+              <dd className="mt-1.5 flex flex-wrap items-center gap-2 font-mono text-[12.5px]">
+                <span className="rounded-[3px] border border-[#C8C9BE] bg-[var(--rr-signal-paper)] px-2.5 py-0.5 text-[var(--rr-graphite)]">
+                  Baseline:{" "}
+                  {statusInfo.hasBaselineStatus
+                    ? `HTTP ${statusInfo.baselineStatus} (${statusInfo.baselineIs2xx ? "2xx" : "non-2xx"})`
+                    : "Not recorded"}
+                </span>
+                <span
+                  className={`rounded-[3px] border px-2.5 py-0.5 font-semibold ${
+                    statusInfo.hasCurrentStatus && !statusInfo.currentIs2xx
+                      ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
+                      : "border-[#96B332] bg-[#EEF5D3] text-[#2B3D05]"
+                  }`}
+                >
+                  Current:{" "}
+                  {statusInfo.hasCurrentStatus
+                    ? `HTTP ${statusInfo.currentStatus} (${statusInfo.category})`
+                    : "Not recorded"}
+                </span>
+                {statusInfo.statusChanged && (
+                  <span className="rounded-[3px] border border-[#D97706]/50 bg-[#FEF3C7] px-2.5 py-0.5 font-semibold text-[#78350F]">
+                    Status changed: {statusInfo.baselineStatus} →{" "}
+                    {statusInfo.currentStatus}
+                  </span>
+                )}
+              </dd>
+            </div>
+          )}
         </dl>
+      )}
+
+      {statusInfo.hasCurrentStatus && !statusInfo.currentIs2xx && (
+        <div
+          role="alert"
+          className="rounded-[6px] border border-[#B84531]/50 bg-[#F2765B]/15 px-5 py-3.5 text-[13.5px] leading-[1.5] text-[#7D2212]"
+        >
+          <strong>Target returned HTTP {statusInfo.currentStatus} (non-2xx).</strong>{" "}
+          {changes.length === 0
+            ? "Structural equality does not indicate a healthy API response."
+            : "HTTP status is reported separately from the structural differences below."}
+        </div>
       )}
 
       {/* Integrated 3-column summary strip */}
