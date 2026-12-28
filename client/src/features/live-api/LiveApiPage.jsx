@@ -60,6 +60,17 @@ export function LiveApiPage({
     runValidation,
     saveRulesToContract,
     updateRule,
+    versionHistoryOpen,
+    baselineVersions,
+    baselineVersionsTotal,
+    versionsLoading,
+    versionsError,
+    selectedVersionDetail,
+    versionDetailLoading,
+    versionDetailError,
+    toggleVersionHistory,
+    inspectBaselineVersion,
+    closeVersionDetail,
   } = useLiveApi({
     database,
     setStorage,
@@ -123,6 +134,17 @@ export function LiveApiPage({
             loading={loading}
             baselineFeedback={baselineFeedback}
             rulesCount={Array.isArray(localRules) ? localRules.length : 0}
+            versionHistoryOpen={versionHistoryOpen}
+            baselineVersions={baselineVersions}
+            baselineVersionsTotal={baselineVersionsTotal}
+            versionsLoading={versionsLoading}
+            versionsError={versionsError}
+            selectedVersionDetail={selectedVersionDetail}
+            versionDetailLoading={versionDetailLoading}
+            versionDetailError={versionDetailError}
+            onToggleVersionHistory={toggleVersionHistory}
+            onInspectVersion={inspectBaselineVersion}
+            onCloseVersionDetail={closeVersionDetail}
             onSaveBaseline={saveAsBaseline}
             onFetchAgain={send}
             onCompareBaseline={compareWithBaseline}

@@ -15,6 +15,71 @@ export const Comparison = mongoose.models.Comparison || mongoose.model("Comparis
 
 export const ALLOWED_ENDPOINT_METHODS = Object.freeze(["GET"]);
 export const ALLOWED_ENDPOINT_STATUSES = Object.freeze(["active", "archived"]);
+export const ALLOWED_BASELINE_CAPTURE_SOURCES = Object.freeze(["manual", "migration"]);
+
+const baselineVersionSchema = new mongoose.Schema({
+  endpointId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Contract",
+    required: true,
+    immutable: true,
+  },
+  version: {
+    type: Number,
+    required: true,
+    min: 1,
+    validate: {
+      validator: Number.isInteger,
+      message: "Baseline version must be a positive integer.",
+    },
+    immutable: true,
+  },
+  capturedUrl: {
+    type: String,
+    required: true,
+    trim: true,
+    maxlength: 2048,
+    immutable: true,
+  },
+  body: {
+    type: mongoose.Schema.Types.Mixed,
+    required: true,
+    immutable: true,
+  },
+  httpStatus: {
+    type: Number,
+    default: null,
+    immutable: true,
+  },
+  contentType: {
+    type: String,
+    default: null,
+    maxlength: 256,
+    immutable: true,
+  },
+  capturedAt: {
+    type: Date,
+    required: true,
+    immutable: true,
+  },
+  captureSource: {
+    type: String,
+    enum: ALLOWED_BASELINE_CAPTURE_SOURCES,
+    default: "manual",
+    required: true,
+    immutable: true,
+  },
+}, {
+  timestamps: { createdAt: true, updatedAt: false },
+  versionKey: false,
+});
+
+// Enforces unique sequential version numbers per endpoint.
+baselineVersionSchema.index({ endpointId: 1, version: 1 }, { unique: true });
+// Supports descending version history retrieval per endpoint.
+baselineVersionSchema.index({ endpointId: 1, version: -1 });
+
+export const BaselineVersion = mongoose.models.BaselineVersion || mongoose.model("BaselineVersion", baselineVersionSchema);
 
 const contractSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 140 },
@@ -23,6 +88,16 @@ const contractSchema = new mongoose.Schema({
   normalizedUrl: { type: String, trim: true, maxlength: 2048, default: "" },
   description: { type: String, trim: true, maxlength: 500, default: "" },
   status: { type: String, enum: ALLOWED_ENDPOINT_STATUSES, default: "active" },
+  // Active baseline version pointers & monotonic concurrency metadata
+  activeBaselineVersionId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "BaselineVersion",
+    default: null,
+  },
+  activeBaselineVersion: { type: Number, default: null },
+  baselineVersionCounter: { type: Number, default: 0, min: 0 },
+  baselineOperationRevision: { type: Number, default: 0, min: 0 },
+  // Legacy compatibility snapshot synced with activeBaselineVersionId
   baseline: { type: mongoose.Schema.Types.Mixed, default: null },
   baselineStatus: { type: Number, default: null },
   validationRules: { type: mongoose.Schema.Types.Mixed, default: null },

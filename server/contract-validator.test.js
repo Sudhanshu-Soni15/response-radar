@@ -574,6 +574,16 @@ test("validateRules: multiple malformed rules accumulate errors for all indices"
 
 function makeContractStore(initial = []) {
   const store = [...initial];
+  const applyUpdate = (doc, update) => {
+    const next = { ...doc };
+    for (const [k, v] of Object.entries(update)) {
+      if (k === "$inc") for (const [f, d] of Object.entries(v)) next[f] = (typeof next[f] === "number" ? next[f] : 0) + d;
+      else if (k === "$set") Object.assign(next, v);
+      else if (k === "$max") for (const [f, m] of Object.entries(v)) next[f] = Math.max(typeof next[f] === "number" ? next[f] : -Infinity, m);
+      else next[k] = v;
+    }
+    return next;
+  };
   return {
     find: () => ({ sort: () => ({ limit: () => ({ lean: () => Promise.resolve([...store]) }) }) }),
     create: (data) => {
@@ -582,10 +592,16 @@ function makeContractStore(initial = []) {
       return Promise.resolve(doc);
     },
     findById: (id) => ({ lean: () => Promise.resolve(store.find((c) => String(c._id) === String(id)) ?? null) }),
+    findOneAndUpdate: (filter, update) => {
+      const i = store.findIndex((c) => Object.entries(filter).every(([k, v]) => v === null ? (c[k] === null || c[k] === undefined) : String(c[k]) === String(v)));
+      if (i === -1) return { lean: () => Promise.resolve(null) };
+      store[i] = applyUpdate(store[i], update);
+      return { lean: () => Promise.resolve(store[i]) };
+    },
     findByIdAndUpdate: (id, update) => {
       const i = store.findIndex((c) => String(c._id) === String(id));
       if (i === -1) return { lean: () => Promise.resolve(null) };
-      store[i] = { ...store[i], ...update };
+      store[i] = applyUpdate(store[i], update);
       return { lean: () => Promise.resolve(store[i]) };
     },
     findByIdAndDelete: (id) => {
@@ -596,10 +612,30 @@ function makeContractStore(initial = []) {
   };
 }
 
+function makeBaselineVersionStore() {
+  const versions = [];
+  return {
+    create: async (doc) => {
+      const created = { _id: `bv-${versions.length + 1}`, ...doc, createdAt: new Date() };
+      versions.push(created);
+      return created;
+    },
+    find: (query = {}) => ({
+      sort: () => ({
+        lean: async () => versions.filter((v) => !query.endpointId || String(v.endpointId) === String(query.endpointId)),
+      }),
+    }),
+    findOne: (query = {}) => ({
+      lean: async () => versions.find((v) => Object.entries(query).every(([k, val]) => String(v[k]) === String(val))) ?? null,
+    }),
+  };
+}
+
 async function withContractApp(contracts, run) {
   const app = createApp({
     databaseConnected: () => true,
     contractModel: makeContractStore(contracts),
+    baselineVersionModel: makeBaselineVersionStore(),
     performLiveRequest: async () => ({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: "{}", size: 2, elapsed: 0 }),
   });
   const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });

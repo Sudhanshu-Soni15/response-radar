@@ -16,8 +16,11 @@ import {
 } from "../../../utils/endpointRegistry";
 import { normalizeUrl } from "../../../utils/formatters";
 import {
+  approveBaselineVersionApi,
   deleteContractApi,
   executeLiveRequest,
+  fetchBaselineVersionDetailApi,
+  fetchBaselineVersionsApi,
   fetchContracts,
   generateSchemaApi,
   refreshContractsList,
@@ -26,6 +29,10 @@ import {
   updateContractLastComparison,
   validateResponseApi,
 } from "../api";
+import {
+  extractBaselineVersionMeta,
+  normalizeBaselineHistoryResponse,
+} from "../baselineVersions";
 import {
   buildLocalSavedContract,
   createBaselineSaveGuard,
@@ -47,6 +54,34 @@ import {
   runGuardedValidation,
 } from "./validationGuard";
 
+function createVersionHistoryTracker() {
+  let historySeq = 0;
+  let detailSeq = 0;
+  return {
+    invalidateAll() {
+      historySeq += 1;
+      detailSeq += 1;
+    },
+    invalidateDetail() {
+      detailSeq += 1;
+    },
+    nextHistory() {
+      historySeq += 1;
+      return historySeq;
+    },
+    isCurrentHistory(seq) {
+      return seq === historySeq;
+    },
+    nextDetail() {
+      detailSeq += 1;
+      return detailSeq;
+    },
+    isCurrentDetail(seq) {
+      return seq === detailSeq;
+    },
+  };
+}
+
 export function useLiveApi({
   database,
   setStorage,
@@ -57,6 +92,7 @@ export function useLiveApi({
   const inFlightController = useRef(null);
   const liveRequestSequence = useRef(0);
   const consumedSelectionNonceRef = useRef(null);
+  const [versionTracker] = useState(createVersionHistoryTracker);
   const [comparisonGuard] = useState(createComparisonGuard);
   const [baselineSaveGuard] = useState(createBaselineSaveGuard);
   const [validationGuard] = useState(createValidationGuard);
@@ -96,6 +132,16 @@ export function useLiveApi({
   const [rulesSaved, setRulesSaved] = useState(false);
   const [localRules, setLocalRules] = useState(null);
 
+  // Read-only baseline version history state (Atlas endpoints only)
+  const [versionHistoryOpen, setVersionHistoryOpen] = useState(false);
+  const [baselineVersions, setBaselineVersions] = useState([]);
+  const [baselineVersionsTotal, setBaselineVersionsTotal] = useState(null);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [versionsError, setVersionsError] = useState("");
+  const [selectedVersionDetail, setSelectedVersionDetail] = useState(null);
+  const [versionDetailLoading, setVersionDetailLoading] = useState(false);
+  const [versionDetailError, setVersionDetailError] = useState("");
+
   useEffect(() => {
     baselineSaveGuard.activate();
     validationGuard.activate();
@@ -107,8 +153,92 @@ export function useLiveApi({
       comparisonGuard.invalidate();
       baselineSaveGuard.dispose();
       validationGuard.dispose();
+      versionTracker.invalidateAll();
     };
-  }, [comparisonGuard, baselineSaveGuard, validationGuard]);
+  }, [comparisonGuard, baselineSaveGuard, validationGuard, versionTracker]);
+
+  const resetVersionHistory = () => {
+    versionTracker.invalidateAll();
+    setVersionHistoryOpen(false);
+    setBaselineVersions([]);
+    setBaselineVersionsTotal(null);
+    setVersionsLoading(false);
+    setVersionsError("");
+    setSelectedVersionDetail(null);
+    setVersionDetailLoading(false);
+    setVersionDetailError("");
+  };
+
+  const loadBaselineVersions = async (contractId, activeVersionId = null) => {
+    if (!contractId || isLocalEndpointId(contractId) || database !== "Database Connected") {
+      return;
+    }
+    const seq = versionTracker.nextHistory();
+    setVersionsLoading(true);
+    setVersionsError("");
+    try {
+      const { data } = await fetchBaselineVersionsApi(contractId);
+      if (!versionTracker.isCurrentHistory(seq)) return;
+      const normalized = normalizeBaselineHistoryResponse(data, activeVersionId);
+      setBaselineVersions(normalized.versions);
+      setBaselineVersionsTotal(normalized.total);
+    } catch (err) {
+      if (!versionTracker.isCurrentHistory(seq)) return;
+      setBaselineVersions([]);
+      setBaselineVersionsTotal(null);
+      setVersionsError(err?.message || "Baseline history could not be loaded.");
+    } finally {
+      if (versionTracker.isCurrentHistory(seq)) {
+        setVersionsLoading(false);
+      }
+    }
+  };
+
+  const toggleVersionHistory = () => {
+    const nextOpen = !versionHistoryOpen;
+    setVersionHistoryOpen(nextOpen);
+    if (
+      nextOpen &&
+      liveBaseline?.contractId &&
+      !isLocalEndpointId(liveBaseline.contractId) &&
+      database === "Database Connected"
+    ) {
+      loadBaselineVersions(
+        liveBaseline.contractId,
+        liveBaseline.activeBaselineVersionId,
+      );
+    }
+  };
+
+  const inspectBaselineVersion = async (versionId) => {
+    const contractId = liveBaseline?.contractId;
+    if (!contractId || !versionId || isLocalEndpointId(contractId) || database !== "Database Connected") {
+      return;
+    }
+    const seq = versionTracker.nextDetail();
+    setVersionDetailLoading(true);
+    setVersionDetailError("");
+    setSelectedVersionDetail(null);
+    try {
+      const { data } = await fetchBaselineVersionDetailApi(contractId, versionId);
+      if (!versionTracker.isCurrentDetail(seq)) return;
+      setSelectedVersionDetail(data.version);
+    } catch (err) {
+      if (!versionTracker.isCurrentDetail(seq)) return;
+      setVersionDetailError(err?.message || "Baseline snapshot could not be loaded.");
+    } finally {
+      if (versionTracker.isCurrentDetail(seq)) {
+        setVersionDetailLoading(false);
+      }
+    }
+  };
+
+  const closeVersionDetail = () => {
+    versionTracker.invalidateDetail();
+    setSelectedVersionDetail(null);
+    setVersionDetailLoading(false);
+    setVersionDetailError("");
+  };
 
   const invalidateComparison = () => {
     comparisonGuard.invalidate();
@@ -191,6 +321,7 @@ export function useLiveApi({
     // Never silently auto-select a contract from a typed URL. Always clear
     // the previous endpoint association and require explicit selection by ID.
     const resolution = resolveUrlEditSelection({ contracts, newUrl });
+    resetVersionHistory();
     setLiveBaseline(null);
     setEndpointName("");
     setLocalRules(null);
@@ -300,6 +431,7 @@ export function useLiveApi({
       normalizedUrl: normalizedResponseUrl,
       body: resp.parsed,
       status: resp.status,
+      contentType: resp.contentType || null,
       savedAt: new Date().toISOString(),
       isJson: resp.isJson,
       isStructuredJson: resp.isStructuredJson,
@@ -334,20 +466,49 @@ export function useLiveApi({
       },
       persist: async (captured) => {
         if (captured.databaseMode === "Database Connected") {
-          // A selected contract only represents this endpoint while its URL
-          // still matches. Editing the URL creates a separate contract instead.
+          // Existing registered endpoint: approve a new immutable BaselineVersion
+          // through the canonical POST /api/contracts/:id/baselines route.
+          if (captured.contractId) {
+            const { ok, data: d, status: httpCode } = await approveBaselineVersionApi({
+              contractId: captured.contractId,
+              body: captured.body,
+              capturedUrl: captured.url,
+              httpStatus: captured.status,
+              contentType: captured.contentType,
+            });
+            if (!ok || !d.success || !d.contract?.id) {
+              const err = new Error(
+                httpCode === 409
+                  ? d.error || "A newer baseline operation superseded this approval."
+                  : d.error || "Baseline version could not be saved.",
+              );
+              err.stale = httpCode === 409 || Boolean(d.stale);
+              throw err;
+            }
+            return {
+              contract: d.contract,
+              version: d.version || null,
+              contractId: d.contract.id,
+              id: d.contract.id,
+              storage: "MongoDB Atlas",
+            };
+          }
+
+          // New standalone URL: create endpoint and immutable v1 on the server.
           const { ok, data: d } = await saveContractBaselineApi({
-            contractId: captured.contractId,
+            contractId: null,
             name: captured.name,
             url: captured.url,
             baseline: captured.body,
             baselineStatus: captured.status,
+            contentType: captured.contentType,
           });
           if (!ok || !d.success || !d.contract?.id) {
             throw new Error(d.error || "Baseline could not be saved.");
           }
           return {
             contract: d.contract,
+            version: d.version || null,
             contractId: d.contract.id,
             id: d.contract.id,
             storage: "MongoDB Atlas",
@@ -382,16 +543,23 @@ export function useLiveApi({
       },
       onUiSuccess: (persisted, captured) => {
         setUrlMatches([]);
+        const versionMeta = extractBaselineVersionMeta(persisted.contract);
+        const savedVersionNumber = persisted.version?.version ?? versionMeta.activeBaselineVersion;
         setLiveBaseline({
           name: captured.name,
           url: captured.url,
+          capturedUrl: persisted.version?.capturedUrl || captured.url,
+          contentType: persisted.version?.contentType ?? captured.contentType ?? null,
           method: persisted.contract?.method || "GET",
           description: persisted.contract?.description || "",
           lifecycleStatus: getEndpointLifecycleStatus(persisted.contract),
           body: captured.body,
           hasBaseline: true,
+          activeBaselineVersionId: persisted.version?.id ?? versionMeta.activeBaselineVersionId,
+          activeBaselineVersion: savedVersionNumber,
+          baselineVersionCounter: versionMeta.baselineVersionCounter,
           status: captured.status,
-          savedAt: captured.savedAt,
+          savedAt: persisted.version?.capturedAt || captured.savedAt,
           isJson: captured.isJson,
           isStructuredJson: captured.isStructuredJson,
           storage: persisted.storage,
@@ -402,11 +570,20 @@ export function useLiveApi({
         setComparison(null);
         setComparisonContext(null);
         if (captured.databaseMode === "Database Connected") {
+          const versionTag = savedVersionNumber ? ` (v${savedVersionNumber})` : "";
           setBaselineFeedback(
             captured.isUpdate
-              ? `Baseline updated for "${captured.name}" in MongoDB Atlas.`
-              : `Baseline saved for "${captured.name}" to MongoDB Atlas.`,
+              ? `Approved baseline${versionTag} for "${captured.name}" in MongoDB Atlas.`
+              : `Saved initial baseline${versionTag} for "${captured.name}" in MongoDB Atlas.`,
           );
+          if (versionHistoryOpen && persisted.contractId) {
+            loadBaselineVersions(
+              persisted.contractId,
+              persisted.version?.id ?? versionMeta.activeBaselineVersionId,
+            );
+          } else if (typeof versionMeta.baselineVersionCounter === "number") {
+            setBaselineVersionsTotal(null);
+          }
         } else {
           setBaselineFeedback(
             captured.isUpdate
@@ -562,18 +739,25 @@ export function useLiveApi({
     const id = getEndpointId(c);
     const local = isLocalEndpointId(id);
     const baselineApproved = hasApprovedBaseline(c);
+    const versionMeta = extractBaselineVersionMeta(c);
 
+    resetVersionHistory();
     setLiveUrl(c.url);
     setEndpointName(c.name);
     setUrlMatches([]);
     setLiveBaseline({
       name: c.name,
       url: c.url,
+      capturedUrl: c.url,
+      contentType: null,
       method: getEndpointMethod(c),
       description: typeof c.description === "string" ? c.description : "",
       lifecycleStatus: getEndpointLifecycleStatus(c),
       body: baselineApproved ? c.baseline : null,
       hasBaseline: baselineApproved,
+      activeBaselineVersionId: baselineApproved ? versionMeta.activeBaselineVersionId : null,
+      activeBaselineVersion: baselineApproved ? versionMeta.activeBaselineVersion : null,
+      baselineVersionCounter: versionMeta.baselineVersionCounter,
       status: baselineApproved ? getEndpointBaselineStatusCode(c) : null,
       savedAt: baselineApproved ? c.updatedAt || c.savedAt || null : null,
       id,
@@ -643,6 +827,7 @@ export function useLiveApi({
       invalidateComparison();
       invalidateBaselineSaveUi();
       invalidateValidation();
+      resetVersionHistory();
       setLiveBaseline(null);
       setComparison(null);
       setComparisonContext(null);
@@ -898,5 +1083,16 @@ export function useLiveApi({
     runValidation,
     saveRulesToContract,
     updateRule,
+    versionHistoryOpen,
+    baselineVersions,
+    baselineVersionsTotal,
+    versionsLoading,
+    versionsError,
+    selectedVersionDetail,
+    versionDetailLoading,
+    versionDetailError,
+    toggleVersionHistory,
+    inspectBaselineVersion,
+    closeVersionDetail,
   };
 }

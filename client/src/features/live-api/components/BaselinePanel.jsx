@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { formatDate, normalizeUrl } from "../../../utils/formatters";
+import { formatBaselineVersionLabel } from "../baselineVersions";
 import {
   compareHttpStatus,
   getOperationEligibility,
@@ -15,6 +16,17 @@ export function BaselinePanel({
   loading,
   baselineFeedback,
   rulesCount,
+  versionHistoryOpen = false,
+  baselineVersions = [],
+  baselineVersionsTotal = null,
+  versionsLoading = false,
+  versionsError = "",
+  selectedVersionDetail = null,
+  versionDetailLoading = false,
+  versionDetailError = "",
+  onToggleVersionHistory,
+  onInspectVersion,
+  onCloseVersionDetail,
   onSaveBaseline,
   onFetchAgain,
   onCompareBaseline,
@@ -124,6 +136,14 @@ export function BaselinePanel({
                 </div>
                 <div>
                   <dt className="text-[11px] uppercase text-[#4E5751]">
+                    Active Version
+                  </dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
+                    {formatBaselineVersionLabel(liveBaseline)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase text-[#4E5751]">
                     Baseline HTTP
                   </dt>
                   <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
@@ -132,6 +152,30 @@ export function BaselinePanel({
                       : liveBaseline.status != null
                         ? `HTTP ${liveBaseline.status}`
                         : "—"}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-[11px] uppercase text-[#4E5751]">
+                    Total Versions
+                  </dt>
+                  <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
+                    {liveBaseline.storage === "MongoDB Atlas"
+                      ? (baselineVersionsTotal ??
+                        (liveBaseline.baselineVersionCounter > 0
+                          ? liveBaseline.baselineVersionCounter
+                          : "—"))
+                      : "Local only"}
+                  </dd>
+                </div>
+                <div className="col-span-2 border-t border-[var(--rr-border)] pt-2">
+                  <dt className="text-[11px] uppercase text-[#4E5751]">
+                    Captured URL
+                  </dt>
+                  <dd
+                    title={liveBaseline.capturedUrl || liveBaseline.url}
+                    className="mt-0.5 break-all text-[11.5px] text-[var(--rr-graphite)]"
+                  >
+                    {liveBaseline.capturedUrl || liveBaseline.url}
                   </dd>
                 </div>
                 <div className="col-span-2 border-t border-[var(--rr-border)] pt-2">
@@ -163,6 +207,100 @@ export function BaselinePanel({
                   JSON and click{" "}
                   <strong className="text-[var(--rr-graphite)]">Save as Baseline</strong>{" "}
                   to approve the first baseline under this endpoint ID.
+                </p>
+              )}
+
+              {/* Read-only Baseline Version History */}
+              {liveBaseline.contractId && liveBaseline.storage === "MongoDB Atlas" ? (
+                <div className="rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-surface)]">
+                  <button
+                    type="button"
+                    onClick={onToggleVersionHistory}
+                    aria-expanded={versionHistoryOpen}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left font-mono text-[11.5px] font-semibold uppercase tracking-[0.05em] text-[var(--rr-graphite)] transition hover:bg-[var(--rr-signal-paper)]"
+                  >
+                    <span>
+                      Version History
+                      {baselineVersionsTotal != null ? ` (${baselineVersionsTotal})` : ""}
+                    </span>
+                    <span aria-hidden="true">{versionHistoryOpen ? "▾" : "▸"}</span>
+                  </button>
+
+                  {versionHistoryOpen && (
+                    <div className="border-t border-[var(--rr-border)] p-2.5">
+                      {versionsLoading ? (
+                        <p className="py-2 text-center font-mono text-[11.5px] text-[#4E5751]">
+                          Loading baseline versions…
+                        </p>
+                      ) : versionsError ? (
+                        <p
+                          role="alert"
+                          className="rounded-[4px] border border-[#B84531]/45 bg-[#F2765B]/15 px-2.5 py-2 text-[12px] text-[#8F2916]"
+                        >
+                          {versionsError}
+                        </p>
+                      ) : baselineVersions.length === 0 ? (
+                        <p className="py-2 text-[12px] text-[#4E5751]">
+                          {liveBaseline.hasBaseline
+                            ? "No version records yet (legacy unversioned baseline)."
+                            : "No approved versions recorded yet."}
+                        </p>
+                      ) : (
+                        <ul className="max-h-56 space-y-1.5 overflow-y-auto">
+                          {baselineVersions.map((ver) => (
+                            <li
+                              key={ver.id}
+                              className={`rounded-[4px] border px-2.5 py-2 text-[11.5px] ${
+                                ver.active
+                                  ? "border-[#96B332] bg-[#EEF5D3]/65"
+                                  : "border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/65"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                                  <strong className="text-[var(--rr-graphite)]">
+                                    v{ver.version}
+                                  </strong>
+                                  <span
+                                    className={`rounded-[2px] border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                      ver.active
+                                        ? "border-[#96B332] bg-[#FAF9F3] text-[#2B3D05]"
+                                        : "border-[#C8C9BE] bg-[var(--rr-surface)] text-[#4E5751]"
+                                    }`}
+                                  >
+                                    {ver.active ? "Active" : "Superseded"}
+                                  </span>
+                                  <span className="text-[10.5px] text-[#4E5751]">
+                                    {ver.captureSource}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectVersion?.(ver.id)}
+                                  className="shrink-0 font-mono text-[11px] font-semibold text-[var(--rr-graphite)] underline decoration-[#9EA297] underline-offset-2 hover:decoration-[var(--rr-graphite)]"
+                                >
+                                  Inspect
+                                </button>
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center justify-between gap-1 font-mono text-[10.5px] text-[#4E5751]">
+                                <span>
+                                  {ver.capturedAt ? formatDate(ver.capturedAt) : "—"}
+                                </span>
+                                <span>
+                                  {ver.httpStatus != null ? `HTTP ${ver.httpStatus}` : "HTTP —"}
+                                </span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/65 px-3 py-2 font-mono text-[11px] leading-[1.45] text-[#4E5751]">
+                  LocalStorage stores only the latest local snapshot. Connect to
+                  MongoDB Atlas for immutable baseline version history.
                 </p>
               )}
             </div>
@@ -316,6 +454,116 @@ export function BaselinePanel({
           >
             {loading ? "Fetching…" : "Fetch Again"}
           </button>
+        </div>
+      )}
+
+      {(versionDetailLoading || versionDetailError || selectedVersionDetail) && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Read-only historical baseline snapshot"
+          className="fixed inset-0 z-50 grid place-items-center bg-[#17211F]/65 p-4"
+          onMouseDown={() => onCloseVersionDetail?.()}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-[6px] border border-[var(--rr-graphite)] bg-[var(--rr-surface)] shadow-xl"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-[var(--rr-border)] bg-[var(--rr-sunken)] px-5 py-4">
+              <div className="min-w-0">
+                <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                  Read-only Snapshot{" "}
+                  {selectedVersionDetail
+                    ? `· ${selectedVersionDetail.active ? "Active" : "Superseded"}`
+                    : ""}
+                </p>
+                <h3 className="mt-1 text-[17px] font-semibold text-[var(--rr-graphite)]">
+                  {selectedVersionDetail
+                    ? `Baseline Version v${selectedVersionDetail.version}`
+                    : "Loading Baseline Snapshot…"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => onCloseVersionDetail?.()}
+                aria-label="Close snapshot viewer"
+                className="rounded-[4px] border border-transparent px-2 py-1 text-[18px] leading-none text-[#4E5751] hover:border-[#BFC2B6] hover:bg-[var(--rr-surface)] hover:text-[var(--rr-graphite)]"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto p-5">
+              {versionDetailLoading && (
+                <p className="py-8 text-center font-mono text-[13px] text-[#4E5751]">
+                  Loading immutable snapshot…
+                </p>
+              )}
+              {versionDetailError && (
+                <div
+                  role="alert"
+                  className="rounded-[4px] border border-[#B84531]/45 bg-[#F2765B]/15 px-4 py-3 text-[13px] text-[#8F2916]"
+                >
+                  {versionDetailError}
+                </div>
+              )}
+              {selectedVersionDetail && (
+                <>
+                  <dl className="grid grid-cols-1 gap-2 rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] p-3 font-mono text-[12px] sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <dt className="text-[10.5px] uppercase text-[#4E5751]">Captured URL</dt>
+                      <dd className="mt-0.5 break-all text-[var(--rr-graphite)]">
+                        {selectedVersionDetail.capturedUrl}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10.5px] uppercase text-[#4E5751]">HTTP Status</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
+                        {selectedVersionDetail.httpStatus != null
+                          ? `HTTP ${selectedVersionDetail.httpStatus}`
+                          : "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10.5px] uppercase text-[#4E5751]">Content-Type</dt>
+                      <dd className="mt-0.5 break-all text-[var(--rr-graphite)]">
+                        {selectedVersionDetail.contentType || "—"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10.5px] uppercase text-[#4E5751]">Capture Source</dt>
+                      <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
+                        {selectedVersionDetail.captureSource}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10.5px] uppercase text-[#4E5751]">Captured At</dt>
+                      <dd className="mt-0.5 text-[var(--rr-graphite)]">
+                        {selectedVersionDetail.capturedAt
+                          ? formatDate(selectedVersionDetail.capturedAt)
+                          : "—"}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <div>
+                    <p className="mb-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[#4E5751]">
+                      Immutable JSON Body (read-only)
+                    </p>
+                    <pre className="max-h-80 overflow-auto rounded-[4px] border border-[#2D3936] bg-[var(--rr-graphite)] p-4 font-mono text-[12.5px] leading-[1.5] text-[#F0EFE7]">
+                      {JSON.stringify(selectedVersionDetail.body, null, 2)}
+                    </pre>
+                  </div>
+
+                  <p className="text-[12px] leading-[1.45] text-[#4E5751]">
+                    Historical snapshots are immutable and cannot be edited or
+                    rolled back directly. To adopt an older structure, capture
+                    and approve a new response to create the next version.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </aside>

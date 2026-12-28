@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   ALLOWED_ENDPOINT_METHODS,
   ALLOWED_ENDPOINT_STATUSES,
+  BaselineVersion,
   Comparison,
   Contract,
   Suite,
@@ -16,7 +17,16 @@ import {
   isDatabaseConfigured,
   isDatabaseConnected,
 } from "./db.js";
-import { hasStructuredBaseline, normalizeEndpointUrl } from "./url-identity.js";
+import {
+  BaselineServiceError,
+  clearActiveBaseline,
+  createBaselineVersion,
+  normalizeContentType,
+  normalizeHttpStatus,
+  serializeBaselineVersionDetail,
+  serializeBaselineVersionSummary,
+} from "./baseline-service.js";
+import { hasStructuredBaseline, isValidHttpUrl, normalizeEndpointUrl } from "./url-identity.js";
 import { compareResponses, parseJson } from "./comparison.js";
 import { executeLiveRequest } from "./live-request.js";
 import { analyzePerformanceMeasurements } from "./performance-analytics.js";
@@ -173,6 +183,9 @@ const serializeContract = (item) => {
     description: typeof item.description === "string" ? item.description : "",
     status: item.status || "active",
     hasBaseline,
+    activeBaselineVersionId: item.activeBaselineVersionId ? String(item.activeBaselineVersionId) : null,
+    activeBaselineVersion: typeof item.activeBaselineVersion === "number" ? item.activeBaselineVersion : null,
+    baselineVersionCounter: typeof item.baselineVersionCounter === "number" ? item.baselineVersionCounter : 0,
     baseline,
     baselineStatus: hasBaseline ? (item.baselineStatus ?? null) : null,
     validationRules: item.validationRules ?? null,
@@ -182,7 +195,7 @@ const serializeContract = (item) => {
   };
 };
 
-export function createApp({ model = Comparison, contractModel = Contract, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
+export function createApp({ model = Comparison, contractModel = Contract, baselineVersionModel = BaselineVersion, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
   const app = express();
   app.use(cors({ origin: allowedOrigins }));
   app.use(express.json({ limit: "1mb" }));
@@ -279,6 +292,19 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     }
     const trimmedUrl = url.trim();
     const hasApprovedBaseline = hasStructuredBaseline(baseline);
+    let cleanBaselineStatus = null;
+    let cleanContentType = null;
+    if (hasApprovedBaseline) {
+      if (!isValidHttpUrl(trimmedUrl)) {
+        return res.status(400).json({ success: false, error: "A valid http:// or https:// URL is required to approve a baseline." });
+      }
+      try {
+        cleanBaselineStatus = normalizeHttpStatus(baselineStatus);
+        cleanContentType = normalizeContentType(req.body?.contentType);
+      } catch (error) {
+        return res.status(error.statusCode || 400).json({ success: false, error: error.message });
+      }
+    }
     try {
       const contract = await contractModel.create({
         name: name.trim(),
@@ -287,12 +313,131 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
         normalizedUrl: normalizeEndpointUrl(trimmedUrl),
         description: metadata.description ?? "",
         status: metadata.status ?? "active",
-        baseline: hasApprovedBaseline ? baseline : null,
-        baselineStatus: hasApprovedBaseline ? (baselineStatus ?? null) : null,
+        activeBaselineVersionId: null,
+        activeBaselineVersion: null,
+        baselineVersionCounter: 0,
+        baselineOperationRevision: 0,
+        baseline: null,
+        baselineStatus: null,
         validationRules: validationRules ?? null,
       });
-      return res.status(201).json({ success: true, contract: serializeContract(contract) });
-    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Contract could not be created." }); }
+      if (!hasApprovedBaseline) {
+        return res.status(201).json({ success: true, contract: serializeContract(contract) });
+      }
+      const outcome = await createBaselineVersion({
+        contractModel,
+        baselineVersionModel,
+        endpointId: contract._id,
+        body: baseline,
+        capturedUrl: trimmedUrl,
+        httpStatus: cleanBaselineStatus,
+        contentType: cleanContentType,
+        captureSource: "manual",
+      });
+      return res.status(201).json({
+        success: true,
+        contract: serializeContract(outcome.contract),
+        version: serializeBaselineVersionSummary(
+          outcome.version,
+          outcome.contract?.activeBaselineVersionId,
+        ),
+      });
+    } catch (error) {
+      const code = error instanceof BaselineServiceError ? error.statusCode : 400;
+      return res.status(code).json({ success: false, error: error.message || "Contract could not be created." });
+    }
+  });
+
+  app.get("/api/contracts/:id/baselines", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    try {
+      const contract = await contractModel.findById(req.params.id).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      const versions = await baselineVersionModel.find({ endpointId: contract._id }).sort({ version: -1 }).lean();
+      const activeId = contract.activeBaselineVersionId ? String(contract.activeBaselineVersionId) : null;
+      return res.json({
+        success: true,
+        endpointId: String(contract._id),
+        activeBaselineVersionId: activeId,
+        activeBaselineVersion: typeof contract.activeBaselineVersion === "number" ? contract.activeBaselineVersion : null,
+        baselineVersionCounter: typeof contract.baselineVersionCounter === "number" ? contract.baselineVersionCounter : 0,
+        total: versions.length,
+        versions: versions.map((doc) => serializeBaselineVersionSummary(doc, activeId)),
+      });
+    } catch (error) {
+      return res.status(error.name === "CastError" ? 400 : 500).json({
+        success: false,
+        error: error.name === "CastError" ? "Invalid contract ID." : "Baseline history could not be retrieved.",
+      });
+    }
+  });
+
+  app.get("/api/contracts/:id/baselines/:versionId", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    try {
+      const contract = await contractModel.findById(req.params.id).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      const doc = await baselineVersionModel.findOne({ _id: req.params.versionId, endpointId: contract._id }).lean();
+      if (!doc) return res.status(404).json({ success: false, error: "Baseline version not found for this endpoint." });
+      return res.json({
+        success: true,
+        version: serializeBaselineVersionDetail(doc, contract.activeBaselineVersionId),
+      });
+    } catch (error) {
+      return res.status(error.name === "CastError" ? 400 : 500).json({
+        success: false,
+        error: error.name === "CastError" ? "Invalid endpoint or baseline version ID." : "Baseline version could not be retrieved.",
+      });
+    }
+  });
+
+  app.post("/api/contracts/:id/baselines", async (req, res) => {
+    if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
+    const { body, capturedUrl, httpStatus = null, contentType = null } = req.body ?? {};
+    if (body === undefined) {
+      return res.status(400).json({ success: false, error: "Baseline body is required." });
+    }
+    if (typeof capturedUrl !== "string" || !capturedUrl.trim()) {
+      return res.status(400).json({ success: false, error: "capturedUrl is required." });
+    }
+    try {
+      const outcome = await createBaselineVersion({
+        contractModel,
+        baselineVersionModel,
+        endpointId: req.params.id,
+        body,
+        capturedUrl,
+        httpStatus,
+        contentType,
+        captureSource: "manual",
+      });
+      const versionSummary = serializeBaselineVersionSummary(
+        outcome.version,
+        outcome.contract?.activeBaselineVersionId,
+      );
+      if (outcome.stale) {
+        return res.status(409).json({
+          success: false,
+          stale: true,
+          error: "A newer baseline operation superseded this approval. The snapshot was saved in history but was not activated.",
+          version: versionSummary,
+          contract: serializeContract(outcome.contract),
+        });
+      }
+      return res.status(201).json({
+        success: true,
+        version: versionSummary,
+        contract: serializeContract(outcome.contract),
+      });
+    } catch (error) {
+      if (error instanceof BaselineServiceError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message });
+      }
+      if (error.name === "CastError") {
+        return res.status(400).json({ success: false, error: "Invalid contract ID." });
+      }
+      return res.status(500).json({ success: false, error: "Baseline version could not be created." });
+    }
   });
 
   app.put("/api/contracts/:id", async (req, res) => {
@@ -305,16 +450,6 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
         status: req.body?.status,
       });
       Object.assign(update, metadata);
-      if (req.body?.baseline !== undefined) {
-        if (req.body.baseline !== null && !hasStructuredBaseline(req.body.baseline)) {
-          return res.status(400).json({ success: false, error: "Baseline must be a JSON object or array." });
-        }
-        update.baseline = req.body.baseline;
-        if (req.body.baseline === null) {
-          update.baselineStatus = null;
-        }
-      }
-      if (req.body?.baseline !== null && req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
       if (req.body?.name) update.name = req.body.name;
       if (req.body?.validationRules !== undefined) {
         const check = validateRules(req.body.validationRules);
@@ -322,10 +457,75 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
         update.validationRules = req.body.validationRules;
       }
       if (req.body?.lastComparisonResult !== undefined) update.lastComparisonResult = req.body.lastComparisonResult;
+
+      // Explicit baseline clear: preserve all BaselineVersion records and counter.
+      if (req.body?.baseline === null) {
+        const cleared = await clearActiveBaseline({
+          contractModel,
+          endpointId: req.params.id,
+          otherUpdates: update,
+        });
+        return res.json({ success: true, contract: serializeContract(cleared) });
+      }
+
+      // Structured baseline supplied via legacy PUT: route through shared versioning service.
+      if (req.body?.baseline !== undefined) {
+        if (!hasStructuredBaseline(req.body.baseline)) {
+          return res.status(400).json({ success: false, error: "Baseline must be a JSON object or array." });
+        }
+        const existingContract = await contractModel.findById(req.params.id).lean();
+        if (!existingContract) return res.status(404).json({ success: false, error: "Contract not found." });
+
+        const capturedUrl = req.body?.capturedUrl !== undefined ? req.body.capturedUrl : existingContract.url;
+        if (!isValidHttpUrl(capturedUrl) || normalizeEndpointUrl(capturedUrl) !== normalizeEndpointUrl(existingContract.url)) {
+          return res.status(400).json({ success: false, error: "Captured URL does not match this endpoint's registered URL." });
+        }
+        const cleanStatus = normalizeHttpStatus(
+          req.body?.baselineStatus !== undefined
+            ? req.body.baselineStatus
+            : (existingContract.baselineStatus ?? null),
+        );
+        const cleanContentType = normalizeContentType(req.body?.contentType ?? null);
+
+        const outcome = await createBaselineVersion({
+          contractModel,
+          baselineVersionModel,
+          endpointId: existingContract._id,
+          body: req.body.baseline,
+          capturedUrl,
+          httpStatus: cleanStatus,
+          contentType: cleanContentType,
+          captureSource: "manual",
+          otherUpdates: update,
+        });
+        const versionSummary = serializeBaselineVersionSummary(
+          outcome.version,
+          outcome.contract?.activeBaselineVersionId,
+        );
+        if (outcome.stale) {
+          return res.status(409).json({
+            success: false,
+            stale: true,
+            error: "A newer baseline operation superseded this approval. The snapshot was saved in history but was not activated.",
+            version: versionSummary,
+            contract: serializeContract(outcome.contract),
+          });
+        }
+        return res.json({
+          success: true,
+          contract: serializeContract(outcome.contract),
+          version: versionSummary,
+        });
+      }
+
+      if (req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
       const contract = await contractModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
       return res.json({ success: true, contract: serializeContract(contract) });
     } catch (error) {
+      if (error instanceof BaselineServiceError) {
+        return res.status(error.statusCode).json({ success: false, error: error.message });
+      }
       if (error.name === "CastError") return res.status(400).json({ success: false, error: "Invalid contract ID." });
       if (error.message && /Unsupported HTTP method|Endpoint description|Invalid endpoint status/.test(error.message)) {
         return res.status(400).json({ success: false, error: error.message });

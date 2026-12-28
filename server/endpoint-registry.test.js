@@ -11,6 +11,33 @@ function makeObjectId() {
   return new mongoose.Types.ObjectId().toHexString();
 }
 
+function applyMockUpdate(doc, update) {
+  const next = { ...doc };
+  for (const [key, value] of Object.entries(update)) {
+    if (key === "$inc") {
+      for (const [f, delta] of Object.entries(value)) {
+        next[f] = (typeof next[f] === "number" ? next[f] : 0) + delta;
+      }
+    } else if (key === "$set") {
+      Object.assign(next, value);
+    } else if (key === "$max") {
+      for (const [f, maxVal] of Object.entries(value)) {
+        next[f] = Math.max(typeof next[f] === "number" ? next[f] : -Infinity, maxVal);
+      }
+    } else {
+      next[key] = value;
+    }
+  }
+  next.updatedAt = new Date();
+  return next;
+}
+
+function matchesFilter(doc, filter) {
+  return Object.entries(filter).every(([k, v]) =>
+    v === null ? (doc[k] === null || doc[k] === undefined) : String(doc[k]) === String(v),
+  );
+}
+
 function makeContractModel(initial = []) {
   const store = [...initial];
   return {
@@ -40,16 +67,59 @@ function makeContractModel(initial = []) {
       const doc = store.find((item) => String(item._id) === String(id)) || null;
       return { async lean() { return doc; } };
     },
+    findOneAndUpdate(filter, update) {
+      const idx = store.findIndex((item) => matchesFilter(item, filter));
+      if (idx === -1) return { async lean() { return null; } };
+      store[idx] = applyMockUpdate(store[idx], update);
+      return { async lean() { return store[idx]; } };
+    },
     findByIdAndUpdate(id, update) {
       const idx = store.findIndex((item) => String(item._id) === String(id));
       if (idx === -1) return { async lean() { return null; } };
-      store[idx] = { ...store[idx], ...update, updatedAt: new Date() };
+      store[idx] = applyMockUpdate(store[idx], update);
       return { async lean() { return store[idx]; } };
     },
     async findByIdAndDelete(id) {
       const idx = store.findIndex((item) => String(item._id) === String(id));
       if (idx === -1) return null;
       return store.splice(idx, 1)[0];
+    },
+  };
+}
+
+function makeBaselineVersionModel(initial = []) {
+  const store = [...initial];
+  return {
+    store,
+    async create(data) {
+      const dup = store.some(
+        (v) => String(v.endpointId) === String(data.endpointId) && v.version === data.version,
+      );
+      if (dup) {
+        const err = new Error("Duplicate baseline version");
+        err.code = 11000;
+        throw err;
+      }
+      const doc = { _id: makeObjectId(), ...data, createdAt: new Date() };
+      store.push(doc);
+      return doc;
+    },
+    find(query = {}) {
+      const matched = store.filter(
+        (v) => !query.endpointId || String(v.endpointId) === String(query.endpointId),
+      );
+      return {
+        sort() {
+          return {
+            async lean() { return [...matched].sort((a, b) => b.version - a.version); },
+          };
+        },
+        async lean() { return [...matched]; },
+      };
+    },
+    findOne(query = {}) {
+      const doc = store.find((v) => matchesFilter(v, query)) || null;
+      return { async lean() { return doc; } };
     },
   };
 }
@@ -89,12 +159,14 @@ function makeSuiteRunModel(initial = []) {
   };
 }
 
-async function withServer({ contracts = [], suites = [], runs = [], performLiveRequest } = {}, run) {
+async function withServer({ contracts = [], versions = [], suites = [], runs = [], performLiveRequest } = {}, run) {
   const contractModel = makeContractModel(contracts);
+  const baselineVersionModel = makeBaselineVersionModel(versions);
   const suiteModel = makeSuiteModel(suites);
   const suiteRunModel = makeSuiteRunModel(runs);
   const app = createApp({
     contractModel,
+    baselineVersionModel,
     suiteModel,
     suiteRunModel,
     databaseConnected: () => true,

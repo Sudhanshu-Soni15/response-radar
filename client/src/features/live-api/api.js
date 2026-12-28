@@ -58,20 +58,57 @@ export async function saveContractBaselineApi({
   url,
   baseline,
   baselineStatus,
+  contentType = null,
 }) {
   const method = contractId ? "PUT" : "POST";
   const endpoint = contractId
     ? `${API_URL}/api/contracts/${contractId}`
     : `${API_URL}/api/contracts`;
   const payload = contractId
-    ? { baseline, baselineStatus }
-    : { name, url, baseline, baselineStatus };
+    ? { baseline, baselineStatus, capturedUrl: url, contentType }
+    : { name, url, baseline, baselineStatus, contentType };
   const r = await fetch(endpoint, {
     method,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   const { ok, data, status, statusText } = await parseApiResponse(r);
+  return { ok, data, status, statusText };
+}
+
+export async function approveBaselineVersionApi({
+  contractId,
+  body,
+  capturedUrl,
+  httpStatus = null,
+  contentType = null,
+}) {
+  const r = await fetch(`${API_URL}/api/contracts/${contractId}/baselines`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ body, capturedUrl, httpStatus, contentType }),
+  });
+  const { ok, data, status, statusText } = await parseApiResponse(r);
+  return { ok, data, status, statusText };
+}
+
+export async function fetchBaselineVersionsApi(contractId) {
+  const r = await fetch(`${API_URL}/api/contracts/${contractId}/baselines`);
+  const { ok, data, status, statusText } = await parseApiResponse(r);
+  if (!ok || !data.success) {
+    throw new Error(data.error || "Baseline version history could not be loaded.");
+  }
+  return { ok, data, status, statusText };
+}
+
+export async function fetchBaselineVersionDetailApi(contractId, versionId) {
+  const r = await fetch(
+    `${API_URL}/api/contracts/${contractId}/baselines/${versionId}`,
+  );
+  const { ok, data, status, statusText } = await parseApiResponse(r);
+  if (!ok || !data.success || !data.version) {
+    throw new Error(data.error || "Baseline version snapshot could not be loaded.");
+  }
   return { ok, data, status, statusText };
 }
 

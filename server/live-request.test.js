@@ -237,7 +237,20 @@ test("CORS allows configured origins and omits unlisted origins", async () => {
 // ── Contract CRUD (mocked model) ────────────────────────────────────────────
 
 const contractRecords = [];
+const versionRecords = [];
 let contractNextId = 1;
+let versionNextId = 1;
+function applyMockUpdate(doc, update) {
+  const next = { ...doc };
+  for (const [k, v] of Object.entries(update)) {
+    if (k === "$inc") for (const [f, d] of Object.entries(v)) next[f] = (typeof next[f] === "number" ? next[f] : 0) + d;
+    else if (k === "$set") Object.assign(next, v);
+    else if (k === "$max") for (const [f, m] of Object.entries(v)) next[f] = Math.max(typeof next[f] === "number" ? next[f] : -Infinity, m);
+    else next[k] = v;
+  }
+  next.updatedAt = new Date();
+  return next;
+}
 const contractModel = {
   async create(data) {
     const record = { ...data, _id: String(contractNextId), createdAt: new Date(), updatedAt: new Date() };
@@ -246,21 +259,47 @@ const contractModel = {
   find() {
     return { sort() { return this; }, limit() { return this; }, async lean() { return [...contractRecords].reverse(); } };
   },
+  findById(id) {
+    const doc = contractRecords.find((r) => String(r._id) === String(id)) || null;
+    return { lean() { return Promise.resolve(doc); } };
+  },
+  findOneAndUpdate(filter, update) {
+    const idx = contractRecords.findIndex((r) => Object.entries(filter).every(([k, v]) => v === null ? (r[k] === null || r[k] === undefined) : String(r[k]) === String(v)));
+    if (idx === -1) return { lean() { return Promise.resolve(null); } };
+    contractRecords[idx] = applyMockUpdate(contractRecords[idx], update);
+    return { lean() { return Promise.resolve(contractRecords[idx]); } };
+  },
   findByIdAndUpdate(id, update) {
-    const idx = contractRecords.findIndex((r) => String(r._id) === id);
-    const value = idx === -1 ? null : (Object.assign(contractRecords[idx], update, { updatedAt: new Date() }), contractRecords[idx]);
-    return { lean() { return Promise.resolve(value); } };
+    const idx = contractRecords.findIndex((r) => String(r._id) === String(id));
+    if (idx === -1) return { lean() { return Promise.resolve(null); } };
+    contractRecords[idx] = applyMockUpdate(contractRecords[idx], update);
+    return { lean() { return Promise.resolve(contractRecords[idx]); } };
   },
   async findByIdAndDelete(id) {
-    const idx = contractRecords.findIndex((r) => String(r._id) === id);
+    const idx = contractRecords.findIndex((r) => String(r._id) === String(id));
     if (idx === -1) return null;
     return contractRecords.splice(idx, 1)[0];
   },
 };
+const baselineVersionModel = {
+  async create(data) {
+    const doc = { ...data, _id: `bv-${versionNextId++}`, createdAt: new Date() };
+    versionRecords.push(doc);
+    return doc;
+  },
+  find(query = {}) {
+    const matched = versionRecords.filter((v) => !query.endpointId || String(v.endpointId) === String(query.endpointId));
+    return { sort() { return { async lean() { return [...matched].sort((a, b) => b.version - a.version); } }; } };
+  },
+  findOne(query = {}) {
+    const doc = versionRecords.find((v) => Object.entries(query).every(([k, val]) => String(v[k]) === String(val))) || null;
+    return { async lean() { return doc; } };
+  },
+};
 
 async function withContractApp(run) {
-  contractRecords.length = 0; contractNextId = 1;
-  const app = createApp({ contractModel, databaseConnected: () => true, performLiveRequest: mockSuccess });
+  contractRecords.length = 0; versionRecords.length = 0; contractNextId = 1; versionNextId = 1;
+  const app = createApp({ contractModel, baselineVersionModel, databaseConnected: () => true, performLiveRequest: mockSuccess });
   const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
   try { await run(`http://127.0.0.1:${server.address().port}`); } finally { await new Promise((r) => server.close(r)); }
 }
