@@ -70,13 +70,19 @@ export function BaselinePanel({
             </h2>
           </div>
           {liveBaseline ? (
-            <span className="inline-flex items-center gap-1.5 rounded-[3px] border border-[#96B332] bg-[#EEF5D3] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#2B3D05]">
-              <span
-                aria-hidden="true"
-                className="inline-block size-1.5 rounded-full bg-[#3D520A]"
-              />
-              Saved
-            </span>
+            liveBaseline.hasBaseline === false ? (
+              <span className="rounded-[3px] border border-[#D97706]/50 bg-[#FEF3C7] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#78350F]">
+                No baseline captured
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-[3px] border border-[#96B332] bg-[#EEF5D3] px-2 py-0.5 font-mono text-[11px] font-semibold text-[#2B3D05]">
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-1.5 rounded-full bg-[#3D520A]"
+                />
+                Approved
+              </span>
+            )
           ) : (
             <span className="rounded-[3px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-0.5 font-mono text-[11px] font-medium text-[#4E5751]">
               None
@@ -100,6 +106,14 @@ export function BaselinePanel({
               </div>
 
               <dl className="grid grid-cols-2 gap-2 rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/70 p-3 font-mono text-[12px]">
+                <div className="col-span-2 border-b border-[var(--rr-border)] pb-2">
+                  <dt className="text-[11px] uppercase text-[#4E5751]">
+                    Endpoint ID
+                  </dt>
+                  <dd className="mt-0.5 break-all text-[11.5px] font-semibold text-[var(--rr-graphite)]">
+                    {liveBaseline.endpointId || liveBaseline.contractId || liveBaseline.id || "—"}
+                  </dd>
+                </div>
                 <div>
                   <dt className="text-[11px] uppercase text-[#4E5751]">
                     Storage
@@ -113,9 +127,11 @@ export function BaselinePanel({
                     Baseline HTTP
                   </dt>
                   <dd className="mt-0.5 font-semibold text-[var(--rr-graphite)]">
-                    {liveBaseline.status != null
-                      ? `HTTP ${liveBaseline.status}`
-                      : "—"}
+                    {liveBaseline.hasBaseline === false
+                      ? "Not captured"
+                      : liveBaseline.status != null
+                        ? `HTTP ${liveBaseline.status}`
+                        : "—"}
                   </dd>
                 </div>
                 <div className="col-span-2 border-t border-[var(--rr-border)] pt-2">
@@ -123,9 +139,11 @@ export function BaselinePanel({
                     Saved At
                   </dt>
                   <dd className="mt-0.5 text-[var(--rr-graphite)]">
-                    {liveBaseline.savedAt
-                      ? formatDate(liveBaseline.savedAt)
-                      : "—"}
+                    {liveBaseline.hasBaseline === false
+                      ? "No baseline captured yet"
+                      : liveBaseline.savedAt
+                        ? formatDate(liveBaseline.savedAt)
+                        : "—"}
                   </dd>
                 </div>
                 <div className="col-span-2 border-t border-[var(--rr-border)] pt-2">
@@ -139,6 +157,14 @@ export function BaselinePanel({
                   </dd>
                 </div>
               </dl>
+              {liveBaseline.hasBaseline === false && (
+                <p className="rounded-[4px] border border-dashed border-[#BFC2B6] bg-[var(--rr-signal-paper)]/60 px-3.5 py-2.5 text-[12.5px] leading-[1.45] text-[#4E5751]">
+                  No baseline captured yet. Send a GET request returning structured
+                  JSON and click{" "}
+                  <strong className="text-[var(--rr-graphite)]">Save as Baseline</strong>{" "}
+                  to approve the first baseline under this endpoint ID.
+                </p>
+              )}
             </div>
           ) : (
             <div className="rounded-[4px] border border-dashed border-[#BFC2B6] bg-[var(--rr-signal-paper)]/60 px-4 py-4 text-[13px] leading-[1.5] text-[#4E5751]">
@@ -257,7 +283,7 @@ export function BaselinePanel({
                 ? savingMode === "update"
                   ? "Updating baseline..."
                   : "Saving baseline..."
-                : sameSelectedUrl
+                : sameSelectedUrl && liveBaseline?.hasBaseline !== false
                   ? "Update Baseline"
                   : "Save as Baseline"}
             </button>

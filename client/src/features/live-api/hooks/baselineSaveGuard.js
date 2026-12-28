@@ -1,3 +1,9 @@
+import {
+  generateLocalEndpointId,
+  getEndpointLifecycleStatus,
+} from "../../../utils/endpointRegistry.js";
+import { normalizeUrl } from "../../../utils/formatters.js";
+
 /**
  * Dedicated operation guard for Live API baseline saves and updates.
  *
@@ -28,6 +34,7 @@ export function buildLocalSavedContract({
   localId,
   savedAt,
   existingContract,
+  randomUUIDFn,
 }) {
   const preservedRules =
     snapshot.existingValidationRules !== undefined
@@ -35,15 +42,40 @@ export function buildLocalSavedContract({
       : existingContract?.validationRules !== undefined
         ? existingContract.validationRules
         : null;
+  const id = localId || generateLocalEndpointId(randomUUIDFn);
+  const existingHasNumericStatus = typeof existingContract?.status === "number";
+  const lifecycleStatus = existingContract
+    ? getEndpointLifecycleStatus(existingContract)
+    : "active";
 
   return {
-    id: localId || `local-${Date.now()}`,
+    ...(existingContract && typeof existingContract === "object"
+      ? existingContract
+      : {}),
+    id,
+    endpointId: id,
     name: snapshot.name,
     url: snapshot.url,
+    method: existingContract?.method || "GET",
+    normalizedUrl: existingContract?.normalizedUrl || normalizeUrl(snapshot.url),
+    description:
+      typeof existingContract?.description === "string"
+        ? existingContract.description
+        : "",
     body: snapshot.body,
     baseline: snapshot.body,
-    status: snapshot.status,
+    hasBaseline: snapshot.body !== null && snapshot.body !== undefined && typeof snapshot.body === "object",
+    baselineStatus: snapshot.status,
+    ...(existingHasNumericStatus
+      ? {
+          status: snapshot.status,
+          registryStatus: lifecycleStatus,
+        }
+      : {
+          status: lifecycleStatus,
+        }),
     savedAt,
+    createdAt: existingContract?.createdAt || savedAt,
     updatedAt: savedAt,
     isJson: snapshot.isJson,
     storage: "Local",

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { isHttp2xx } from "../responseClassification";
+import { getValidationMessage, getValidationOutcome } from "../validationOutcome";
 
 const TYPE_OPTIONS = [
   "string",
@@ -479,7 +480,14 @@ export function ContractValidator({
       )}
 
       {/* Validation Results */}
-      {validationResult && (
+      {validationResult && (() => {
+        const outcome = getValidationOutcome(validationResult);
+        const isSkipped = outcome === "skipped";
+        const isPassed = outcome === "passed";
+        const summary = validationResult.summary || { total: 0, passed: 0, failed: 0, warnings: 0 };
+        const issues = Array.isArray(validationResult.issues) ? validationResult.issues : [];
+        const skippedMessage = getValidationMessage(validationResult, "skipped");
+        return (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -487,11 +495,11 @@ export function ContractValidator({
                 Validation Result
               </h4>
               <p className="mt-0.5 text-[13px] text-[#4E5751] sm:text-[14px]">
-                {validationResult.passed
-                  ? "All configured contract rules passed."
-                  : `${validationResult.summary.failed} rule${validationResult.summary.failed === 1 ? "" : "s"} failed.`}
-                {validationResult.summary.warnings > 0 &&
-                  ` · ${validationResult.summary.warnings} warning${validationResult.summary.warnings === 1 ? "" : "s"}.`}
+                {isSkipped
+                  ? skippedMessage
+                  : getValidationMessage(validationResult, outcome)}
+                {!isSkipped && summary.warnings > 0 &&
+                  ` · ${summary.warnings} warning${summary.warnings === 1 ? "" : "s"}.`}
               </p>
             </div>
             <button
@@ -503,7 +511,7 @@ export function ContractValidator({
             </button>
           </div>
 
-          {/* Separate HTTP status notice when non-2xx passes/fails validation */}
+          {/* Separate HTTP status notice when non-2xx passes/fails/skips validation */}
           {typeof responseStatus === "number" && !isHttp2xx(responseStatus) && (
             <div
               role="alert"
@@ -519,120 +527,174 @@ export function ContractValidator({
           <div
             role="status"
             className={`flex items-start gap-3 rounded-[6px] border px-5 py-4 ${
-              validationResult.passed
-                ? "border-[#96B332] bg-[#EEF5D3]/70 text-[#253404]"
-                : "border-[#B84531]/50 bg-[#F2765B]/15 text-[#7D2212]"
+              isSkipped
+                ? "border-[#BFC2B6] bg-[var(--rr-sunken)]/70 text-[var(--rr-graphite)]"
+                : isPassed
+                  ? "border-[#96B332] bg-[#EEF5D3]/70 text-[#253404]"
+                  : "border-[#B84531]/50 bg-[#F2765B]/15 text-[#7D2212]"
             }`}
           >
             <span
               aria-hidden="true"
               className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-[4px] border font-mono text-[13px] font-bold ${
-                validationResult.passed
-                  ? "border-[#96B332] bg-[#FAF9F3] text-[#2B3D05]"
-                  : "border-[#B84531] bg-[#FAF9F3] text-[#8F2916]"
+                isSkipped
+                  ? "border-[#9EA297] bg-[var(--rr-surface)] text-[#4E5751]"
+                  : isPassed
+                    ? "border-[#96B332] bg-[#FAF9F3] text-[#2B3D05]"
+                    : "border-[#B84531] bg-[#FAF9F3] text-[#8F2916]"
               }`}
             >
-              {validationResult.passed ? "✓" : "!"}
+              {isSkipped ? "—" : isPassed ? "✓" : "!"}
             </span>
             <div>
               <strong className="block font-mono text-[14px] font-semibold tracking-[0.04em]">
-                CONTRACT {validationResult.passed ? "PASSED" : "FAILED"}
+                {isSkipped
+                  ? "VALIDATION SKIPPED"
+                  : `CONTRACT ${isPassed ? "PASSED" : "FAILED"}`}
               </strong>
               <span className="mt-0.5 block text-[13px] leading-[1.45] sm:text-[14px]">
-                {validationResult.passed
-                  ? "The live response satisfies every active validation rule."
-                  : `${validationResult.summary.failed} failed rule${validationResult.summary.failed === 1 ? "" : "s"} must be resolved.`}
+                {isSkipped
+                  ? `${skippedMessage} Generate draft rules or load a saved contract with rules to run validation.`
+                  : isPassed
+                    ? "The live response satisfies every active validation rule."
+                    : `${summary.failed} failed rule${summary.failed === 1 ? "" : "s"} must be resolved.`}
               </span>
             </div>
           </div>
 
-          {/* Integrated 4-cell Summary Strip */}
-          <div className="grid grid-cols-2 divide-y divide-[var(--rr-border)] rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
-            <div className="px-4 py-4">
-              <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
-                Rules Checked
-              </span>
-              <strong className="mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums text-[var(--rr-graphite)]">
-                {validationResult.summary.total}
-              </strong>
-            </div>
-            <div className="px-4 py-4">
-              <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
-                Passed
-              </span>
-              <strong className="mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums text-[#2B3D05]">
-                {validationResult.summary.passed}
-              </strong>
-            </div>
-            <div className="px-4 py-4">
-              <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
-                Failed
-              </span>
-              <strong
-                className={`mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums ${
-                  validationResult.summary.failed > 0
-                    ? "text-[#B84531]"
-                    : "text-[var(--rr-graphite)]"
-                }`}
-              >
-                {validationResult.summary.failed}
-              </strong>
-            </div>
-            <div className="px-4 py-4">
-              <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
-                Warnings
-              </span>
-              <strong
-                className={`mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums ${
-                  validationResult.summary.warnings > 0
-                    ? "text-[#92400E]"
-                    : "text-[var(--rr-graphite)]"
-                }`}
-              >
-                {validationResult.summary.warnings}
-              </strong>
-            </div>
-          </div>
-
-          {/* Validation Issues */}
-          {validationResult.issues.length > 0 ? (
-            <div className="overflow-hidden rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)]">
-              <div className="border-b border-[var(--rr-border)] px-5 py-3.5">
-                <h5 className="text-[15px] font-semibold text-[var(--rr-graphite)]">
-                  Validation Issues ({validationResult.issues.length})
-                </h5>
+          {!isSkipped && (
+            <>
+              {/* Integrated 4-cell Summary Strip */}
+              <div className="grid grid-cols-2 divide-y divide-[var(--rr-border)] rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)] sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                <div className="px-4 py-4">
+                  <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                    Rules Checked
+                  </span>
+                  <strong className="mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums text-[var(--rr-graphite)]">
+                    {summary.total}
+                  </strong>
+                </div>
+                <div className="px-4 py-4">
+                  <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                    Passed
+                  </span>
+                  <strong className="mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums text-[#2B3D05]">
+                    {summary.passed}
+                  </strong>
+                </div>
+                <div className="px-4 py-4">
+                  <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                    Failed
+                  </span>
+                  <strong
+                    className={`mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums ${
+                      summary.failed > 0
+                        ? "text-[#B84531]"
+                        : "text-[var(--rr-graphite)]"
+                    }`}
+                  >
+                    {summary.failed}
+                  </strong>
+                </div>
+                <div className="px-4 py-4">
+                  <span className="block font-mono text-[11px] font-semibold uppercase tracking-[0.07em] text-[#4E5751]">
+                    Warnings
+                  </span>
+                  <strong
+                    className={`mt-1.5 block font-mono text-[26px] font-semibold leading-none tabular-nums ${
+                      summary.warnings > 0
+                        ? "text-[#92400E]"
+                        : "text-[var(--rr-graphite)]"
+                    }`}
+                  >
+                    {summary.warnings}
+                  </strong>
+                </div>
               </div>
 
-              {/* Desktop Issues Table */}
-              <div className="hidden lg:block">
-                <table className="w-full table-fixed border-collapse text-left">
-                  <colgroup>
-                    <col className="w-[13%]" />
-                    <col className="w-[22%]" />
-                    <col className="w-[17%]" />
-                    <col className="w-[17%]" />
-                    <col className="w-[31%]" />
-                  </colgroup>
-                  <thead className="border-b border-[var(--rr-border)] bg-[var(--rr-sunken)]/70 font-mono text-[11px] uppercase tracking-[0.07em] text-[#4E5751]">
-                    <tr>
-                      <th className="px-5 py-3 font-semibold">Severity</th>
-                      <th className="px-4 py-3 font-semibold">Path</th>
-                      <th className="px-4 py-3 font-semibold">Expected</th>
-                      <th className="px-4 py-3 font-semibold">Actual</th>
-                      <th className="px-5 py-3 font-semibold">Explanation</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[var(--rr-border)]">
-                    {validationResult.issues.map((issue, i) => {
+              {/* Validation Issues */}
+              {issues.length > 0 ? (
+                <div className="overflow-hidden rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)]">
+                  <div className="border-b border-[var(--rr-border)] px-5 py-3.5">
+                    <h5 className="text-[15px] font-semibold text-[var(--rr-graphite)]">
+                      Validation Issues ({issues.length})
+                    </h5>
+                  </div>
+
+                  {/* Desktop Issues Table */}
+                  <div className="hidden lg:block">
+                    <table className="w-full table-fixed border-collapse text-left">
+                      <colgroup>
+                        <col className="w-[13%]" />
+                        <col className="w-[22%]" />
+                        <col className="w-[17%]" />
+                        <col className="w-[17%]" />
+                        <col className="w-[31%]" />
+                      </colgroup>
+                      <thead className="border-b border-[var(--rr-border)] bg-[var(--rr-sunken)]/70 font-mono text-[11px] uppercase tracking-[0.07em] text-[#4E5751]">
+                        <tr>
+                          <th className="px-5 py-3 font-semibold">Severity</th>
+                          <th className="px-4 py-3 font-semibold">Path</th>
+                          <th className="px-4 py-3 font-semibold">Expected</th>
+                          <th className="px-4 py-3 font-semibold">Actual</th>
+                          <th className="px-5 py-3 font-semibold">Explanation</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--rr-border)]">
+                        {issues.map((issue, i) => {
+                          const isErr = issue.severity === "error";
+                          return (
+                            <tr
+                              key={`${issue.path}-${issue.rule}-${i}`}
+                              className="align-top transition-colors hover:bg-[var(--rr-signal-paper)]/60"
+                            >
+                              <td className="px-5 py-3.5">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 rounded-[3px] border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase ${
+                                    isErr
+                                      ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
+                                      : "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]"
+                                  }`}
+                                >
+                                  {issue.severity}
+                                </span>
+                              </td>
+                              <td className="px-4 py-3.5">
+                                <code className="inline-block max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[12.5px] font-semibold text-[var(--rr-graphite)]">
+                                  {issue.path}
+                                </code>
+                              </td>
+                              <td className="px-4 py-3.5 font-mono text-[12.5px] break-words text-[#4E5751]">
+                                {issue.expected}
+                              </td>
+                              <td className="px-4 py-3.5 font-mono text-[12.5px] break-words text-[#4E5751]">
+                                {issue.actual}
+                              </td>
+                              <td className="px-5 py-3.5 text-[13.5px] leading-[1.45] text-[var(--rr-graphite)]">
+                                {issue.explanation}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Mobile & Tablet Issues Stack */}
+                  <div className="divide-y divide-[var(--rr-border)] lg:hidden">
+                    {issues.map((issue, i) => {
                       const isErr = issue.severity === "error";
                       return (
-                        <tr
+                        <div
                           key={`${issue.path}-${issue.rule}-${i}`}
-                          className="align-top transition-colors hover:bg-[var(--rr-signal-paper)]/60"
+                          className="space-y-2 p-4"
                         >
-                          <td className="px-5 py-3.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <code className="max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[12.5px] font-semibold text-[var(--rr-graphite)]">
+                              {issue.path}
+                            </code>
                             <span
-                              className={`inline-flex items-center gap-1.5 rounded-[3px] border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase ${
+                              className={`rounded-[3px] border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase ${
                                 isErr
                                   ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
                                   : "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]"
@@ -640,81 +702,40 @@ export function ContractValidator({
                             >
                               {issue.severity}
                             </span>
-                          </td>
-                          <td className="px-4 py-3.5">
-                            <code className="inline-block max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[12.5px] font-semibold text-[var(--rr-graphite)]">
-                              {issue.path}
-                            </code>
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-[12.5px] break-words text-[#4E5751]">
-                            {issue.expected}
-                          </td>
-                          <td className="px-4 py-3.5 font-mono text-[12.5px] break-words text-[#4E5751]">
-                            {issue.actual}
-                          </td>
-                          <td className="px-5 py-3.5 text-[13.5px] leading-[1.45] text-[var(--rr-graphite)]">
+                          </div>
+                          <p className="text-[13.5px] leading-[1.45] text-[var(--rr-graphite)]">
                             {issue.explanation}
-                          </td>
-                        </tr>
+                          </p>
+                          <div className="grid grid-cols-1 gap-2 rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/60 p-2.5 font-mono text-[12px] sm:grid-cols-2">
+                            <div className="break-words text-[#4E5751]">
+                              <span className="font-semibold text-[var(--rr-graphite)]">
+                                Expected:{" "}
+                              </span>
+                              {issue.expected}
+                            </div>
+                            <div className="break-words text-[#4E5751]">
+                              <span className="font-semibold text-[var(--rr-graphite)]">
+                                Actual:{" "}
+                              </span>
+                              {issue.actual}
+                            </div>
+                          </div>
+                        </div>
                       );
                     })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Mobile & Tablet Issues Stack */}
-              <div className="divide-y divide-[var(--rr-border)] lg:hidden">
-                {validationResult.issues.map((issue, i) => {
-                  const isErr = issue.severity === "error";
-                  return (
-                    <div
-                      key={`${issue.path}-${issue.rule}-${i}`}
-                      className="space-y-2 p-4"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <code className="max-w-full break-all rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2 py-1 font-mono text-[12.5px] font-semibold text-[var(--rr-graphite)]">
-                          {issue.path}
-                        </code>
-                        <span
-                          className={`rounded-[3px] border px-2 py-0.5 font-mono text-[11px] font-semibold uppercase ${
-                            isErr
-                              ? "border-[#B84531]/45 bg-[#F2765B]/15 text-[#8F2916]"
-                              : "border-[#D97706]/50 bg-[#FEF3C7] text-[#78350F]"
-                          }`}
-                        >
-                          {issue.severity}
-                        </span>
-                      </div>
-                      <p className="text-[13.5px] leading-[1.45] text-[var(--rr-graphite)]">
-                        {issue.explanation}
-                      </p>
-                      <div className="grid grid-cols-1 gap-2 rounded-[4px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)]/60 p-2.5 font-mono text-[12px] sm:grid-cols-2">
-                        <div className="break-words text-[#4E5751]">
-                          <span className="font-semibold text-[var(--rr-graphite)]">
-                            Expected:{" "}
-                          </span>
-                          {issue.expected}
-                        </div>
-                        <div className="break-words text-[#4E5751]">
-                          <span className="font-semibold text-[var(--rr-graphite)]">
-                            Actual:{" "}
-                          </span>
-                          {issue.actual}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-[6px] border border-[#96B332] bg-[#EEF5D3]/50 px-5 py-4 text-[14px] text-[#2B3D05]">
-              No validation issues found — the response satisfies all configured
-              rules.
-            </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-[6px] border border-[#96B332] bg-[#EEF5D3]/50 px-5 py-4 text-[14px] text-[#2B3D05]">
+                  No validation issues found — the response satisfies all configured
+                  rules.
+                </div>
+              )}
+            </>
           )}
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

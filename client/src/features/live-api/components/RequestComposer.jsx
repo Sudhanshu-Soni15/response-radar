@@ -1,10 +1,14 @@
 import { useId } from "react";
+import { getEndpointId, hasApprovedBaseline } from "../../../utils/endpointRegistry";
 
 export function RequestComposer({
   endpointName,
   onEndpointNameChange,
   url,
   onUrlChange,
+  selectedEndpoint = null,
+  urlMatches = [],
+  onSelectEndpoint,
   loading,
   liveError,
   hasResponse,
@@ -22,9 +26,16 @@ export function RequestComposer({
         <h2 className="text-[17px] font-semibold leading-[1.35] text-[var(--rr-graphite)] sm:text-[18px]">
           Request Composer
         </h2>
-        <span className="rounded-[3px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2.5 py-0.5 font-mono text-[12px] text-[#4E5751]">
-          Proxied via backend SSRF guard
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedEndpoint && (
+            <span className="rounded-[3px] border border-[#96B332] bg-[#EEF5D3] px-2.5 py-0.5 font-mono text-[11.5px] font-semibold text-[#2B3D05]">
+              Selected: {selectedEndpoint.name} ({selectedEndpoint.endpointId || selectedEndpoint.id})
+            </span>
+          )}
+          <span className="rounded-[3px] border border-[var(--rr-border)] bg-[var(--rr-signal-paper)] px-2.5 py-0.5 font-mono text-[12px] text-[#4E5751]">
+            Proxied via backend SSRF guard
+          </span>
+        </div>
       </div>
 
       <div className="space-y-4">
@@ -95,6 +106,42 @@ export function RequestComposer({
           />
         </div>
       </div>
+
+      {!selectedEndpoint && Array.isArray(urlMatches) && urlMatches.length > 0 && (
+        <div
+          role="status"
+          className="mt-4 space-y-2.5 rounded-[4px] border border-[#D97706]/55 bg-[#FEF3C7] px-4 py-3 text-[13px] text-[#78350F]"
+        >
+          <p className="font-medium">
+            {urlMatches.length === 1
+              ? "An active registered endpoint matches this URL. Select it explicitly to attach its ID, baseline, and validation rules:"
+              : `${urlMatches.length} active endpoints share this URL. Select the exact endpoint you want by name and ID:`}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {urlMatches.map((match) => {
+              const id = getEndpointId(match);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onSelectEndpoint?.(match)}
+                  className="inline-flex min-h-[34px] flex-col items-start rounded-[4px] border border-[var(--rr-graphite)] bg-[var(--rr-surface)] px-3 py-1.5 text-left text-[12px] text-[var(--rr-graphite)] transition hover:bg-[#EEF5D3]"
+                >
+                  <span className="font-semibold">
+                    {match.name}{" "}
+                    <span className="font-mono text-[11px] font-normal text-[#4E5751]">
+                      · {hasApprovedBaseline(match) ? "Baseline approved" : "No baseline captured"}
+                    </span>
+                  </span>
+                  <span className="font-mono text-[10.5px] text-[#68716B]">
+                    ID: {id}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {liveError && (
         <div

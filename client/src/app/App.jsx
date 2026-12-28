@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AppShell } from "./AppShell";
 import { ComparePage } from "../features/compare/ComparePage";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
+import { EndpointsPage } from "../features/endpoints/EndpointsPage";
 import { HistoryPage } from "../features/history/HistoryPage";
 import { LiveApiPage } from "../features/live-api/LiveApiPage";
 import { PerformancePage } from "../features/performance/PerformancePage";
@@ -29,6 +30,7 @@ export function App() {
   const [compareSource, setCompareSource] = useState("");
   const [compareError, setCompareError] = useState("");
   const [helpOpen, setHelpOpen] = useState(false);
+  const [pendingEndpointSelection, setPendingEndpointSelection] = useState(null);
 
   const loadLocal = () => {
     setStorage("localStorage fallback");
@@ -133,6 +135,15 @@ export function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const openEndpointInLiveApi = (endpoint) => {
+    setPendingEndpointSelection({
+      id: endpoint?.id || endpoint?.endpointId || null,
+      endpoint,
+      nonce: Date.now(),
+    });
+    goLiveApi();
+  };
+
   const addLocalComparison = (
     nextResult,
     source,
@@ -194,6 +205,12 @@ export function App() {
           onView={viewComparison}
         />
       )}
+      {page === "Endpoints" && (
+        <EndpointsPage
+          database={database}
+          onOpenInLiveApi={openEndpointInLiveApi}
+        />
+      )}
       {page === "Compare" && (
         <ComparePage
           baseline={baseline}
@@ -220,6 +237,8 @@ export function App() {
           database={database}
           setStorage={setStorage}
           setHistory={setHistory}
+          initialEndpointSelection={pendingEndpointSelection}
+          onConsumeEndpointSelection={() => setPendingEndpointSelection(null)}
         />
       )}
       {page === "History" && (

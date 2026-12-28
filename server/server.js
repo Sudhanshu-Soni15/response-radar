@@ -243,8 +243,19 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
 
   app.get("/api/contracts", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
-    try { const items = await contractModel.find({}).sort({ updatedAt: -1 }).limit(50).lean(); return res.json({ success: true, contracts: items.map(serializeContract) }); }
-    catch { return res.status(500).json({ success: false, error: "Contracts could not be retrieved." }); }
+    const rawStatus = req.query?.status;
+    const query = {};
+    if (rawStatus !== undefined) {
+      if (typeof rawStatus !== "string" || !ALLOWED_ENDPOINT_STATUSES.includes(rawStatus.trim())) {
+        return res.status(400).json({ success: false, error: `Invalid status filter "${String(rawStatus)}". Allowed: ${ALLOWED_ENDPOINT_STATUSES.join(", ")}.` });
+      }
+      query.status = rawStatus.trim();
+    }
+    try {
+      const items = await contractModel.find(query).sort({ updatedAt: -1 }).lean();
+      const contracts = items.map(serializeContract);
+      return res.json({ success: true, contracts, total: contracts.length });
+    } catch { return res.status(500).json({ success: false, error: "Contracts could not be retrieved." }); }
   });
 
   app.post("/api/contracts", async (req, res) => {
@@ -299,8 +310,11 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
           return res.status(400).json({ success: false, error: "Baseline must be a JSON object or array." });
         }
         update.baseline = req.body.baseline;
+        if (req.body.baseline === null) {
+          update.baselineStatus = null;
+        }
       }
-      if (req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
+      if (req.body?.baseline !== null && req.body?.baselineStatus !== undefined) update.baselineStatus = req.body.baselineStatus;
       if (req.body?.name) update.name = req.body.name;
       if (req.body?.validationRules !== undefined) {
         const check = validateRules(req.body.validationRules);
@@ -320,6 +334,47 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     }
   });
 
+  function evaluateContractValidation(response, rawRules, { rulesLabel = "validationRules", emptyMessage = "No validation rules are configured." } = {}) {
+    if (response === null || typeof response !== "object") {
+      return {
+        httpStatus: 400,
+        payload: { success: false, error: "Response payload must be a JSON object or array." },
+      };
+    }
+    if (rawRules === null || rawRules === undefined || (Array.isArray(rawRules) && rawRules.length === 0)) {
+      return {
+        httpStatus: 200,
+        payload: {
+          success: true,
+          status: "skipped",
+          configured: false,
+          passed: null,
+          message: emptyMessage,
+          issues: [],
+          summary: { total: 0, passed: 0, failed: 0, errors: 0, warnings: 0 },
+        },
+      };
+    }
+    const rulesCheck = validateRules(rawRules);
+    if (!rulesCheck.valid) {
+      return {
+        httpStatus: 400,
+        payload: { success: false, error: `Invalid ${rulesLabel}: ${rulesCheck.errors.join(" ")}` },
+      };
+    }
+    const result = validateResponse(response, rawRules);
+    const status = !result.passed ? "failed" : result.summary.warnings > 0 ? "warning" : "passed";
+    return {
+      httpStatus: 200,
+      payload: {
+        success: true,
+        status,
+        configured: true,
+        ...result,
+      },
+    };
+  }
+
   app.post("/api/contracts/:id/validate", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
     const { response } = req.body ?? {};
@@ -327,12 +382,14 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     try {
       const contract = await contractModel.findById(req.params.id).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
-      if (!hasStructuredBaseline(contract.baseline)) {
-        return res.status(400).json({ success: false, error: "No approved baseline exists for this endpoint." });
+      const { httpStatus, payload } = evaluateContractValidation(response, contract.validationRules, {
+        rulesLabel: "validationRules",
+        emptyMessage: "No validation rules are configured for this endpoint.",
+      });
+      if (httpStatus === 200) {
+        return res.json({ contractName: contract.name, ...payload });
       }
-      const rules = Array.isArray(contract.validationRules) ? contract.validationRules : [];
-      const result = validateResponse(response, rules);
-      return res.json({ success: true, contractName: contract.name, ...result });
+      return res.status(httpStatus).json(payload);
     } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Validation could not be completed." }); }
   });
 
@@ -340,13 +397,12 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     // Stateless validation — no DB required. Useful for local fallback.
     const { response, rules } = req.body ?? {};
     if (response === undefined) return res.status(400).json({ success: false, error: "A response payload is required." });
-    if (rules !== undefined && rules !== null) {
-      const check = validateRules(rules);
-      if (!check.valid) return res.status(400).json({ success: false, error: `Invalid rules: ${check.errors.join(" ")}` });
-    }
     try {
-      const result = validateResponse(response, Array.isArray(rules) ? rules : []);
-      return res.json({ success: true, ...result });
+      const { httpStatus, payload } = evaluateContractValidation(response, rules, {
+        rulesLabel: "rules",
+        emptyMessage: "No validation rules are configured.",
+      });
+      return res.status(httpStatus).json(payload);
     } catch (error) { return res.status(400).json({ success: false, error: error.message || "Validation failed." }); }
   });
 
@@ -460,6 +516,14 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     } catch { return res.status(500).json({ success: false, error: "Suites could not be retrieved." }); }
   });
 
+  async function findArchivedContractsByIds(ids) {
+    const validIds = [...new Set((ids || []).map(String))].filter((id) => mongoose.isValidObjectId(id));
+    if (validIds.length === 0) return [];
+    const query = contractModel.find({ _id: { $in: validIds } });
+    const docs = typeof query?.lean === "function" ? await query.lean() : await query;
+    return (Array.isArray(docs) ? docs : []).filter((doc) => doc && doc.status === "archived");
+  }
+
   app.post("/api/suites", async (req, res) => {
     if (!databaseConnected()) return dbGuard(res);
     const { name, description = "", contractIds = [] } = req.body ?? {};
@@ -468,6 +532,14 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
     if (!Array.isArray(contractIds)) return res.status(400).json({ success: false, error: "contractIds must be an array." });
     const unique = [...new Set(contractIds.map(String))];
     try {
+      const archived = await findArchivedContractsByIds(unique);
+      if (archived.length > 0) {
+        const names = archived.map((doc) => doc.name || String(doc._id)).join(", ");
+        return res.status(400).json({
+          success: false,
+          error: `Archived endpoints cannot be added to a suite: ${names}. Restore them first.`,
+        });
+      }
       const suite = await suiteModel.create({ name: name.trim(), description: String(description).trim().slice(0, 500), contractIds: unique });
       return res.status(201).json({ success: true, suite: serializeSuite(suite) });
     } catch (error) { return res.status(400).json({ success: false, error: error.message || "Suite could not be created." }); }
@@ -485,10 +557,25 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
   app.put("/api/suites/:id", async (req, res) => {
     if (!databaseConnected()) return dbGuard(res);
     try {
+      const existingSuite = await suiteModel.findById(req.params.id).lean();
+      if (!existingSuite) return res.status(404).json({ success: false, error: "Suite not found." });
       const update = {};
       if (req.body?.name) update.name = String(req.body.name).trim().slice(0, 140);
       if (req.body?.description !== undefined) update.description = String(req.body.description).trim().slice(0, 500);
-      if (Array.isArray(req.body?.contractIds)) update.contractIds = [...new Set(req.body.contractIds.map(String))];
+      if (Array.isArray(req.body?.contractIds)) {
+        const nextIds = [...new Set(req.body.contractIds.map(String))];
+        const existingSet = new Set((existingSuite.contractIds || []).map(String));
+        const addedIds = nextIds.filter((id) => !existingSet.has(id));
+        const archived = await findArchivedContractsByIds(addedIds);
+        if (archived.length > 0) {
+          const names = archived.map((doc) => doc.name || String(doc._id)).join(", ");
+          return res.status(400).json({
+            success: false,
+            error: `Archived endpoints cannot be added to a suite: ${names}. Restore them first.`,
+          });
+        }
+        update.contractIds = nextIds;
+      }
       const suite = await suiteModel.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true }).lean();
       if (!suite) return res.status(404).json({ success: false, error: "Suite not found." });
       return res.json({ success: true, suite: serializeSuite(suite) });
@@ -535,6 +622,7 @@ export function createApp({ model = Comparison, contractModel = Contract, suiteM
           : `Contract ${id} was deleted or could not be found.` };
         return {
           id: String(contract._id), name: contract.name, url: contract.url,
+          status: contract.status || "active",
           baseline: contract.baseline ?? null,
           validationRules: contract.validationRules ?? null,
         };

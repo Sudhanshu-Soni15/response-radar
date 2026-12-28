@@ -1,31 +1,53 @@
-import { normalizeUrl } from "../../../utils/formatters";
+import { useMemo } from "react";
+import {
+  buildDuplicateCounts,
+  getEndpointId,
+  hasApprovedBaseline,
+  isDuplicateEndpoint,
+  isEndpointArchived,
+} from "../../../utils/endpointRegistry";
 
 export function SavedContracts({
   contracts,
   contractsLoading,
   contractsError,
   liveBaseline,
-  activeUrl,
   onLoad,
-  onDelete,
 }) {
+  const activeContracts = useMemo(
+    () => (Array.isArray(contracts) ? contracts.filter((c) => !isEndpointArchived(c)) : []),
+    [contracts],
+  );
+  const archivedCount = Array.isArray(contracts)
+    ? contracts.length - activeContracts.length
+    : 0;
+  const duplicateCounts = useMemo(
+    () => buildDuplicateCounts(contracts),
+    [contracts],
+  );
+
   return (
     <section
-      aria-label="Saved API contracts"
+      aria-label="Registered active endpoints"
       className="rounded-[6px] border border-[#C8C9BE] bg-[var(--rr-surface)]"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--rr-border)] px-5 py-3.5">
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <h2 className="text-[15px] font-semibold text-[var(--rr-graphite)] sm:text-[16px]">
-            Saved Contracts
+            Active Endpoints
           </h2>
           <span className="rounded-[3px] border border-[#C8C9BE] bg-[var(--rr-signal-paper)] px-2 py-0.5 font-mono text-[12px] font-semibold tabular-nums text-[var(--rr-graphite)]">
-            {contracts.length}
+            {activeContracts.length}
           </span>
+          {archivedCount > 0 && (
+            <span className="font-mono text-[11px] text-[#68716B]">
+              {archivedCount} archived hidden (manage in Endpoints)
+            </span>
+          )}
         </div>
         {contractsLoading && (
           <span className="font-mono text-[12px] text-[#4E5751]">
-            Loading saved contracts…
+            Loading endpoints…
           </span>
         )}
       </div>
@@ -39,89 +61,80 @@ export function SavedContracts({
         </div>
       )}
 
-      {contracts.length === 0 ? (
+      {activeContracts.length === 0 ? (
         <div className="px-5 py-5 text-[14px] text-[#4E5751]">
           {contractsLoading
-            ? "Loading contracts…"
-            : "No saved contracts yet. Fetch an endpoint and save a baseline to store it here."}
+            ? "Loading endpoints…"
+            : "No active endpoints yet. Register an endpoint in the Endpoints tab or fetch a URL below and save a baseline."}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 sm:p-5">
-          {contracts.map((c) => {
-            const isSelected = Boolean(
-              (liveBaseline?.contractId && liveBaseline.contractId === c.id) ||
-                (liveBaseline?.id && liveBaseline.id === c.id) ||
-                (!liveBaseline &&
-                  activeUrl &&
-                  normalizeUrl(activeUrl) === normalizeUrl(c.url)),
-            );
+          {activeContracts.map((c) => {
+            const id = getEndpointId(c);
+            const selectedId = liveBaseline?.endpointId || liveBaseline?.contractId || liveBaseline?.id || null;
+            const isSelected = Boolean(selectedId && selectedId === id);
             const ruleCount = Array.isArray(c.validationRules)
               ? c.validationRules.length
               : 0;
+            const approved = hasApprovedBaseline(c);
+            const duplicate = isDuplicateEndpoint(c, duplicateCounts);
 
             return (
-              <div
-                key={c.id}
-                className={`flex min-w-0 items-stretch overflow-hidden rounded-[4px] border transition-colors ${
+              <button
+                key={id}
+                type="button"
+                onClick={() => onLoad(c)}
+                aria-pressed={isSelected}
+                className={`flex min-w-0 flex-col rounded-[4px] border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--rr-graphite)] ${
                   isSelected
                     ? "border-[var(--rr-graphite)] bg-[#EEF5D3]/50 ring-1 ring-[var(--rr-graphite)]"
                     : "border-[#D8D9CF] bg-[var(--rr-signal-paper)]/65 hover:border-[#9EA297] hover:bg-[var(--rr-sunken)]/70"
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => onLoad(c)}
-                  aria-pressed={isSelected}
-                  className="min-w-0 flex-1 px-3.5 py-2.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--rr-graphite)]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-2">
-                      <span
-                        aria-hidden="true"
-                        className={`inline-block size-2 shrink-0 rounded-full ${
-                          isSelected
-                            ? "border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)]"
-                            : "bg-[#9EA297]"
-                        }`}
-                      />
-                      <span className="truncate text-[14px] font-semibold text-[var(--rr-graphite)]">
-                        {c.name}
-                      </span>
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block size-2 shrink-0 rounded-full ${
+                        isSelected
+                          ? "border border-[var(--rr-graphite)] bg-[var(--rr-radar-lime)]"
+                          : "bg-[#9EA297]"
+                      }`}
+                    />
+                    <span className="truncate text-[14px] font-semibold text-[var(--rr-graphite)]">
+                      {c.name}
                     </span>
-                    {ruleCount > 0 && (
-                      <span className="shrink-0 rounded-[2px] border border-[#C8C9BE] bg-[var(--rr-surface)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#4E5751]">
-                        {ruleCount} {ruleCount === 1 ? "rule" : "rules"}
-                      </span>
-                    )}
-                  </div>
-                  <span
-                    title={c.url}
-                    className="mt-1 block truncate font-mono text-[12px] text-[#4E5751]"
-                  >
-                    {c.url}
                   </span>
-                </button>
+                  {ruleCount > 0 && (
+                    <span className="shrink-0 rounded-[2px] border border-[#C8C9BE] bg-[var(--rr-surface)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[#4E5751]">
+                      {ruleCount} {ruleCount === 1 ? "rule" : "rules"}
+                    </span>
+                  )}
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => onDelete(c)}
-                  aria-label={`Delete contract ${c.name}`}
-                  title={`Delete ${c.name}`}
-                  className="flex w-9 shrink-0 items-center justify-center border-l border-[var(--rr-border)] text-[#4E5751] transition hover:bg-[#F2765B]/15 hover:text-[#8F2916] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--rr-graphite)]"
+                <span
+                  title={c.url}
+                  className="mt-1 block w-full truncate font-mono text-[12px] text-[#4E5751]"
                 >
-                  <svg
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    aria-hidden="true"
-                    className="size-3.5"
-                  >
-                    <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-                  </svg>
-                </button>
-              </div>
+                  {c.url}
+                </span>
+
+                <div className="mt-1.5 flex w-full flex-wrap items-center gap-1.5 font-mono text-[10px] text-[#68716B]">
+                  <span className="truncate" title={id}>
+                    ID: {id}
+                  </span>
+                  {duplicate && (
+                    <span className="rounded-[2px] border border-[#D97706]/50 bg-[#FEF3C7] px-1 py-0.5 font-semibold text-[#78350F]">
+                      Duplicate URL
+                    </span>
+                  )}
+                  {!approved && (
+                    <span className="rounded-[2px] border border-[#C8C9BE] bg-[var(--rr-surface)] px-1 py-0.5 text-[#4E5751]">
+                      No baseline
+                    </span>
+                  )}
+                </div>
+              </button>
             );
           })}
         </div>

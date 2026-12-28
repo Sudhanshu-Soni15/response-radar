@@ -8,10 +8,17 @@ import { ResponseViewer } from "./components/ResponseViewer";
 import { SavedContracts } from "./components/SavedContracts";
 import { useLiveApi } from "./hooks/useLiveApi";
 
-export function LiveApiPage({ database, setStorage, setHistory }) {
+export function LiveApiPage({
+  database,
+  setStorage,
+  setHistory,
+  initialEndpointSelection = null,
+  onConsumeEndpointSelection,
+}) {
   const {
     url,
     endpointName,
+    urlMatches,
     setEndpointName,
     loading,
     resp,
@@ -48,13 +55,18 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
     saveAsBaseline,
     compareWithBaseline,
     loadContract,
-    deleteContract,
     copyBody,
     generateSchemaFromResp,
     runValidation,
     saveRulesToContract,
     updateRule,
-  } = useLiveApi({ database, setStorage, setHistory });
+  } = useLiveApi({
+    database,
+    setStorage,
+    setHistory,
+    initialEndpointSelection,
+    onConsumeEndpointSelection,
+  });
 
   return (
     <div className="space-y-7">
@@ -65,9 +77,7 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
         contractsLoading={contractsLoading}
         contractsError={contractsError}
         liveBaseline={liveBaseline}
-        activeUrl={url}
         onLoad={loadContract}
-        onDelete={deleteContract}
       />
 
       <RequestComposer
@@ -75,6 +85,9 @@ export function LiveApiPage({ database, setStorage, setHistory }) {
         onEndpointNameChange={setEndpointName}
         url={url}
         onUrlChange={handleUrlChange}
+        selectedEndpoint={liveBaseline}
+        urlMatches={urlMatches}
+        onSelectEndpoint={loadContract}
         loading={loading}
         liveError={liveError}
         hasResponse={Boolean(resp)}

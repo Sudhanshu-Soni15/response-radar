@@ -5,6 +5,7 @@ import { Modal } from "../../components/ui/Modal";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { Stat } from "../../components/ui/Stat";
 import { StatusBadge } from "../../components/ui/StatusBadge";
+import { isEndpointArchived } from "../../utils/endpointRegistry";
 import { RunResultsView } from "./components/RunResultsView";
 import { SuiteFormModal } from "./components/SuiteFormModal";
 import { useTestSuites } from "./hooks/useTestSuites";
@@ -305,12 +306,22 @@ export function TestSuitesPage({ database }) {
                     <div className="mt-4 flex flex-wrap gap-1.5">
                       {suite.contractIds.map((cid) => {
                         const contract = contracts.find((c) => c.id === cid);
+                        const archived = contract && isEndpointArchived(contract);
                         return (
                           <span
                             key={cid}
-                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] text-slate-600"
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] ${
+                              archived
+                                ? "border-slate-300 bg-slate-100 text-slate-500"
+                                : "border-slate-200 bg-slate-50 text-slate-600"
+                            }`}
                           >
-                            {contract ? contract.name : cid}
+                            <span>{contract ? contract.name : cid}</span>
+                            {archived && (
+                              <span className="rounded bg-slate-200 px-1 text-[9px] font-bold uppercase text-slate-600">
+                                Archived
+                              </span>
+                            )}
                           </span>
                         );
                       })}

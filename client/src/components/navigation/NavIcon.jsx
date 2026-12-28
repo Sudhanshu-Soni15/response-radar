@@ -20,6 +20,14 @@ export function NavIcon({ name, className = "size-3.5 shrink-0" }) {
           <rect x="2" y="9" width="5" height="5" rx="0.75" />
         </svg>
       );
+    case "endpoints":
+      return (
+        <svg {...props}>
+          <circle cx="4" cy="4.5" r="1.5" />
+          <circle cx="4" cy="11.5" r="1.5" />
+          <path d="M7 4.5h6.5M7 11.5h6.5M4 6v4" />
+        </svg>
+      );
     case "compare":
       return (
         <svg {...props}>

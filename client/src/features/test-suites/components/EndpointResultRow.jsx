@@ -16,6 +16,11 @@ export function EndpointResultRow({ result }) {
           <span className="font-semibold text-slate-700">
             {result.contractName}
           </span>
+          {result.endpointStatus === "archived" && (
+            <span className="ml-1.5 rounded border border-slate-300 bg-slate-100 px-1 py-0.5 text-[9px] font-bold uppercase text-slate-600">
+              Archived
+            </span>
+          )}
           <span className="mt-0.5 block font-mono text-[10px] text-slate-400">
             {result.contractId || "Unknown contract ID"}
           </span>
@@ -95,6 +100,24 @@ export function EndpointResultRow({ result }) {
                   </dd>
                 </div>
               </div>
+
+              {result.skipReason && (
+                <div className="rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-slate-700">
+                  <strong className="mb-1 block text-[10px] font-bold uppercase text-slate-500">
+                    Endpoint skipped
+                  </strong>
+                  {result.skipReason}
+                </div>
+              )}
+
+              {result.structuralSkipReason && !result.skipReason && (
+                <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-slate-600">
+                  <strong className="mr-1 text-[10px] font-bold uppercase text-slate-400">
+                    Structural comparison skipped:
+                  </strong>
+                  {result.structuralSkipReason}
+                </div>
+              )}
 
               {result.requestError && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">

@@ -373,12 +373,16 @@ async function withApp(run) {
   try { await run(`http://127.0.0.1:${server.address().port}`); } finally { await new Promise((r) => server.close(r)); }
 }
 
-test("POST /api/validate with no rules → passes", async () => {
+test("POST /api/validate with no rules → skipped (not passed)", async () => {
   await withApp(async (base) => {
     const res = await fetch(`${base}/api/validate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ response: { id: 1 }, rules: [] }) });
+    assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
-    assert.equal(data.passed, true);
+    assert.equal(data.status, "skipped");
+    assert.equal(data.configured, false);
+    assert.equal(data.passed, null);
+    assert.match(data.message, /no validation rules/i);
   });
 });
 
@@ -777,7 +781,7 @@ test("POST /api/validate rejects plain-object rules → 400", async () => {
   });
 });
 
-test("POST /api/validate accepts null rules → 200 (no-rules case)", async () => {
+test("POST /api/validate with null rules → 200 skipped (not passed)", async () => {
   await withContractApp([], async (base) => {
     const res = await fetch(`${base}/api/validate`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -786,11 +790,14 @@ test("POST /api/validate accepts null rules → 200 (no-rules case)", async () =
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
-    assert.equal(data.passed, true);
+    assert.equal(data.status, "skipped");
+    assert.equal(data.configured, false);
+    assert.equal(data.passed, null);
+    assert.match(data.message, /no validation rules/i);
   });
 });
 
-test("POST /api/validate accepts undefined rules (omitted) → 200 (no-rules case)", async () => {
+test("POST /api/validate with undefined rules (omitted) → 200 skipped (not passed)", async () => {
   await withContractApp([], async (base) => {
     const res = await fetch(`${base}/api/validate`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -799,11 +806,14 @@ test("POST /api/validate accepts undefined rules (omitted) → 200 (no-rules cas
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
-    assert.equal(data.passed, true);
+    assert.equal(data.status, "skipped");
+    assert.equal(data.configured, false);
+    assert.equal(data.passed, null);
+    assert.match(data.message, /no validation rules/i);
   });
 });
 
-test("POST /api/validate accepts empty array rules → 200 (no-rules case)", async () => {
+test("POST /api/validate with empty array rules → 200 skipped (not passed)", async () => {
   await withContractApp([], async (base) => {
     const res = await fetch(`${base}/api/validate`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -812,22 +822,60 @@ test("POST /api/validate accepts empty array rules → 200 (no-rules case)", asy
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
-    assert.equal(data.passed, true);
+    assert.equal(data.status, "skipped");
+    assert.equal(data.configured, false);
+    assert.equal(data.passed, null);
+    assert.match(data.message, /no validation rules/i);
+  });
+});
+
+test("POST /api/validate requires a structured JSON object or array response → 400", async () => {
+  await withContractApp([], async (base) => {
+    const rules = [{ path: "id", type: "number", required: true }];
+    for (const badBody of ["text", 42, null, true]) {
+      const res = await fetch(`${base}/api/validate`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ response: badBody, rules }),
+      });
+      assert.equal(res.status, 400, `Expected 400 for response=${JSON.stringify(badBody)}`);
+      const data = await res.json();
+      assert.equal(data.success, false);
+      assert.match(data.error, /JSON object or array/i);
+    }
   });
 });
 
 test("POST /api/validate with valid rules executes and returns result → 200", async () => {
   await withContractApp([], async (base) => {
-    const rules = [{ path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null }];
-    const res = await fetch(`${base}/api/validate`, {
+    const rules = [
+      { path: "id", type: "number", required: true, allowedValues: null, additionalFields: "allow", items: null },
+      { path: "user", type: "object", required: false, allowedValues: null, additionalFields: "warn", items: null },
+      { path: "user.nickname", type: "string", required: false, allowedValues: null, additionalFields: "allow", items: null },
+    ];
+    const passRes = await fetch(`${base}/api/validate`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ response: { id: 42 }, rules }),
     });
-    assert.equal(res.status, 200);
-    const data = await res.json();
-    assert.equal(data.success, true);
-    assert.equal(data.passed, true);
-    assert.equal(data.issues.length, 0);
+    assert.equal(passRes.status, 200);
+    const passData = await passRes.json();
+    assert.equal(passData.success, true);
+    assert.equal(passData.status, "passed");
+    assert.equal(passData.configured, true);
+    assert.equal(passData.passed, true);
+    assert.equal(passData.issues.length, 0);
+
+    const warnRes = await fetch(`${base}/api/validate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ response: { id: 42, user: { extra: true } }, rules }),
+    });
+    assert.equal(warnRes.status, 200);
+    const warnData = await warnRes.json();
+    assert.equal(warnData.success, true);
+    assert.equal(warnData.status, "warning");
+    assert.equal(warnData.configured, true);
+    assert.equal(warnData.passed, true);
+    assert.equal(warnData.summary.warnings, 1);
+    assert.equal(warnData.issues[0].severity, "warning");
   });
 });
 
@@ -841,6 +889,8 @@ test("POST /api/validate with valid rules detects a failure → 200 with passed:
     assert.equal(res.status, 200);
     const data = await res.json();
     assert.equal(data.success, true);
+    assert.equal(data.status, "failed");
+    assert.equal(data.configured, true);
     assert.equal(data.passed, false);
     assert.ok(data.issues.length > 0);
   });

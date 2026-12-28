@@ -21,6 +21,37 @@ export async function executeLiveRequest(url, signal) {
   return { ok, data, status, statusText };
 }
 
+export async function registerEndpointApi({
+  name,
+  url,
+  method = "GET",
+  description = "",
+}) {
+  const r = await fetch(`${API_URL}/api/contracts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, url, method, description }),
+  });
+  const { ok, data } = await parseApiResponse(r);
+  if (!ok || !data.success || !data.contract?.id) {
+    throw new Error(data.error || "Endpoint could not be registered.");
+  }
+  return data.contract;
+}
+
+export async function updateEndpointStatusApi(contractId, status) {
+  const r = await fetch(`${API_URL}/api/contracts/${contractId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  const { ok, data } = await parseApiResponse(r);
+  if (!ok || !data.success || !data.contract?.id) {
+    throw new Error(data.error || "Endpoint status could not be updated.");
+  }
+  return data.contract;
+}
+
 export async function saveContractBaselineApi({
   contractId,
   name,
@@ -32,15 +63,13 @@ export async function saveContractBaselineApi({
   const endpoint = contractId
     ? `${API_URL}/api/contracts/${contractId}`
     : `${API_URL}/api/contracts`;
+  const payload = contractId
+    ? { baseline, baselineStatus }
+    : { name, url, baseline, baselineStatus };
   const r = await fetch(endpoint, {
     method,
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name,
-      url,
-      baseline,
-      baselineStatus,
-    }),
+    body: JSON.stringify(payload),
   });
   const { ok, data, status, statusText } = await parseApiResponse(r);
   return { ok, data, status, statusText };

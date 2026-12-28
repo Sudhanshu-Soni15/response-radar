@@ -145,7 +145,9 @@ export function getOperationEligibility({ resp, liveBaseline, sameSelectedUrl })
       compareDisabledReason = describeIneligibleReason(resp.bodyKind);
     } else if (!baselineStructured) {
       compareDisabledReason =
-        "The saved baseline is not a structured JSON object or array and cannot be compared structurally.";
+        liveBaseline.hasBaseline === false
+          ? "No approved baseline exists for this endpoint yet. Save a baseline first to compare structurally."
+          : "The saved baseline is not a structured JSON object or array and cannot be compared structurally.";
     }
   }
 

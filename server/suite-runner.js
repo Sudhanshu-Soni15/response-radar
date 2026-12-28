@@ -68,6 +68,21 @@ async function runEndpoint(contract, performRequest) {
     return result;
   }
 
+  if (contract.status === "archived") {
+    const rawRules = contract.validationRules;
+    result.hasBaseline = hasStructuredBaseline(contract.baseline);
+    result.hasValidationRules = !(
+      rawRules === null ||
+      rawRules === undefined ||
+      (Array.isArray(rawRules) && rawRules.length === 0)
+    );
+    result.endpointStatus = "archived";
+    result.skipReason = "Endpoint is archived.";
+    result.finishedAt = new Date().toISOString();
+    result.durationMs = Date.now() - t0;
+    return result;
+  }
+
   // ── Execute request ───────────────────────────────────────────────────────
   let rawResp;
   try {

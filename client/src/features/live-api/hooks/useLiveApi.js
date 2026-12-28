@@ -4,6 +4,16 @@ import {
   createAtlasComparison,
 } from "../../../services/comparisonsApi";
 import { CONTRACTS_KEY, safeContracts } from "../../../utils/constants";
+import {
+  getEndpointBaselineStatusCode,
+  getEndpointId,
+  getEndpointLifecycleStatus,
+  getEndpointMethod,
+  hasApprovedBaseline,
+  isEndpointArchived,
+  isLocalEndpointId,
+  resolveUrlEditSelection,
+} from "../../../utils/endpointRegistry";
 import { normalizeUrl } from "../../../utils/formatters";
 import {
   deleteContractApi,
@@ -37,9 +47,16 @@ import {
   runGuardedValidation,
 } from "./validationGuard";
 
-export function useLiveApi({ database, setStorage, setHistory }) {
+export function useLiveApi({
+  database,
+  setStorage,
+  setHistory,
+  initialEndpointSelection = null,
+  onConsumeEndpointSelection,
+}) {
   const inFlightController = useRef(null);
   const liveRequestSequence = useRef(0);
+  const consumedSelectionNonceRef = useRef(null);
   const [comparisonGuard] = useState(createComparisonGuard);
   const [baselineSaveGuard] = useState(createBaselineSaveGuard);
   const [validationGuard] = useState(createValidationGuard);
@@ -47,6 +64,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     "https://jsonplaceholder.typicode.com/users/1",
   );
   const [endpointName, setEndpointName] = useState("");
+  const [urlMatches, setUrlMatches] = useState([]);
   const [loading, setLoading] = useState(false);
   const [resp, setResp] = useState(null);
   const [liveError, setLiveError] = useState("");
@@ -170,34 +188,14 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     setLiveError("");
     setBaselineFeedback("");
 
-    const matchingContract = contracts.find(
-      (c) => normalizeUrl(c.url) === normalizeUrl(newUrl),
-    );
-    if (matchingContract) {
-      setEndpointName(matchingContract.name);
-      setLiveBaseline({
-        name: matchingContract.name,
-        url: matchingContract.url,
-        body: matchingContract.baseline,
-        status: matchingContract.baselineStatus,
-        savedAt: matchingContract.updatedAt || matchingContract.savedAt,
-        id: matchingContract.id,
-        contractId: matchingContract.id?.startsWith("local-")
-          ? null
-          : matchingContract.id,
-        storage: matchingContract.id?.startsWith("local-")
-          ? "Local"
-          : database === "Database Connected"
-            ? "MongoDB Atlas"
-            : "Local",
-        isJson: isStructuredJsonValue(matchingContract.baseline),
-        isStructuredJson: isStructuredJsonValue(matchingContract.baseline),
-      });
-      loadValidationRulesFromContract(matchingContract);
-    } else {
-      setLocalRules(null);
-      setRulesSaved(false);
-    }
+    // Never silently auto-select a contract from a typed URL. Always clear
+    // the previous endpoint association and require explicit selection by ID.
+    const resolution = resolveUrlEditSelection({ contracts, newUrl });
+    setLiveBaseline(null);
+    setEndpointName("");
+    setLocalRules(null);
+    setRulesSaved(false);
+    setUrlMatches(resolution.matchingEndpoints);
   };
 
   const send = async () => {
@@ -287,15 +285,17 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       liveBaseline?.url &&
         normalizeUrl(liveBaseline.url) === normalizedResponseUrl,
     );
+    const hasExistingBaseline = isSameUrl && Boolean(liveBaseline?.hasBaseline);
     const contractId = isSameUrl ? liveBaseline?.contractId || null : null;
-    const localId = isSameUrl ? liveBaseline?.id || null : null;
+    const localId =
+      isSameUrl && isLocalEndpointId(liveBaseline?.id) ? liveBaseline.id : null;
     const existingId = database === "Database Connected" ? contractId : localId;
     const existingContract = existingId
-      ? contracts.find((contract) => contract.id === existingId)
+      ? contracts.find((contract) => getEndpointId(contract) === existingId)
       : null;
 
     const snapshot = {
-      name: responseName,
+      name: isSameUrl && liveBaseline?.name ? liveBaseline.name : responseName,
       url: responseUrl,
       normalizedUrl: normalizedResponseUrl,
       body: resp.parsed,
@@ -303,7 +303,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
       savedAt: new Date().toISOString(),
       isJson: resp.isJson,
       isStructuredJson: resp.isStructuredJson,
-      isUpdate: isSameUrl,
+      isUpdate: hasExistingBaseline,
       contractId,
       localId,
       databaseMode: database,
@@ -366,7 +366,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         });
         const baseList =
           latestLocal.length > 0 ? latestLocal : captured.fallbackContracts;
-        const next = mergeContractRecord(baseList, saved, 20);
+        const next = mergeContractRecord(baseList, saved);
         localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
         return {
           contract: saved,
@@ -375,24 +375,28 @@ export function useLiveApi({ database, setStorage, setHistory }) {
           storage: "Local",
         };
       },
-      onPersist: (persisted, captured) => {
-        const maxItems =
-          captured.databaseMode === "Database Connected" ? undefined : 20;
+      onPersist: (persisted) => {
         setContracts((current) =>
-          mergeContractRecord(current, persisted.contract, maxItems),
+          mergeContractRecord(current, persisted.contract),
         );
       },
       onUiSuccess: (persisted, captured) => {
+        setUrlMatches([]);
         setLiveBaseline({
           name: captured.name,
           url: captured.url,
+          method: persisted.contract?.method || "GET",
+          description: persisted.contract?.description || "",
+          lifecycleStatus: getEndpointLifecycleStatus(persisted.contract),
           body: captured.body,
+          hasBaseline: true,
           status: captured.status,
           savedAt: captured.savedAt,
           isJson: captured.isJson,
           isStructuredJson: captured.isStructuredJson,
           storage: persisted.storage,
           contractId: persisted.contractId,
+          endpointId: persisted.id,
           id: persisted.id,
         });
         setComparison(null);
@@ -540,6 +544,14 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   };
 
   const loadContract = (c) => {
+    if (!c) return;
+    if (isEndpointArchived(c)) {
+      setLiveError(
+        `Endpoint "${c.name}" is archived. Restore it in the Endpoint Registry before using it in Live API.`,
+      );
+      return;
+    }
+
     if (inFlightController.current) {
       inFlightController.current.abort();
       inFlightController.current = null;
@@ -547,23 +559,33 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     ++liveRequestSequence.current;
     setLoading(false);
 
+    const id = getEndpointId(c);
+    const local = isLocalEndpointId(id);
+    const baselineApproved = hasApprovedBaseline(c);
+
     setLiveUrl(c.url);
     setEndpointName(c.name);
+    setUrlMatches([]);
     setLiveBaseline({
       name: c.name,
       url: c.url,
-      body: c.baseline,
-      status: c.baselineStatus,
-      savedAt: c.updatedAt || c.savedAt,
-      id: c.id,
-      contractId: c.id?.startsWith("local-") ? null : c.id,
-      storage: c.id?.startsWith("local-")
+      method: getEndpointMethod(c),
+      description: typeof c.description === "string" ? c.description : "",
+      lifecycleStatus: getEndpointLifecycleStatus(c),
+      body: baselineApproved ? c.baseline : null,
+      hasBaseline: baselineApproved,
+      status: baselineApproved ? getEndpointBaselineStatusCode(c) : null,
+      savedAt: baselineApproved ? c.updatedAt || c.savedAt || null : null,
+      id,
+      endpointId: id,
+      contractId: local ? null : id,
+      storage: local
         ? "Local"
         : database === "Database Connected"
           ? "MongoDB Atlas"
           : "Local",
-      isJson: isStructuredJsonValue(c.baseline),
-      isStructuredJson: isStructuredJsonValue(c.baseline),
+      isJson: baselineApproved && isStructuredJsonValue(c.baseline),
+      isStructuredJson: baselineApproved && isStructuredJsonValue(c.baseline),
     });
     setResp(null);
     invalidateComparison();
@@ -576,10 +598,34 @@ export function useLiveApi({ database, setStorage, setHistory }) {
     loadValidationRulesFromContract(c);
   };
 
+  useEffect(() => {
+    if (!initialEndpointSelection?.nonce) return;
+    if (consumedSelectionNonceRef.current === initialEndpointSelection.nonce) {
+      return;
+    }
+    consumedSelectionNonceRef.current = initialEndpointSelection.nonce;
+    const requestedId = initialEndpointSelection.id;
+    const target =
+      (requestedId &&
+        contracts.find((item) => getEndpointId(item) === requestedId)) ||
+      initialEndpointSelection.endpoint ||
+      null;
+    if (target) {
+      queueMicrotask(() => {
+        loadContract(target);
+        onConsumeEndpointSelection?.();
+      });
+    } else {
+      onConsumeEndpointSelection?.();
+    }
+  });
+
   const deleteContract = async (c) => {
-    if (database === "Database Connected") {
+    const id = getEndpointId(c);
+    if (!id) return;
+    if (database === "Database Connected" && !isLocalEndpointId(id)) {
       try {
-        await deleteContractApi(c.id);
+        await deleteContractApi(id);
       } catch {
         setLiveError(
           "Could not delete the contract from Atlas. Please retry.",
@@ -587,13 +633,13 @@ export function useLiveApi({ database, setStorage, setHistory }) {
         return;
       }
     } else {
-      const next = contracts.filter((x) => x.id !== c.id);
+      const next = contracts.filter((x) => getEndpointId(x) !== id);
       localStorage.setItem(CONTRACTS_KEY, JSON.stringify(next));
     }
 
-    setContracts((items) => items.filter((x) => x.id !== c.id));
+    setContracts((items) => items.filter((x) => getEndpointId(x) !== id));
 
-    if (liveBaseline?.contractId === c.id || liveBaseline?.id === c.id) {
+    if (liveBaseline?.contractId === id || liveBaseline?.id === id) {
       invalidateComparison();
       invalidateBaselineSaveUi();
       invalidateValidation();
@@ -808,6 +854,7 @@ export function useLiveApi({ database, setStorage, setHistory }) {
   return {
     url,
     endpointName,
+    urlMatches,
     setEndpointName,
     loading,
     resp,
