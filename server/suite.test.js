@@ -117,10 +117,23 @@ async function withApp({ suites = [], runs = [], contracts = [], contractLookupE
   const runStore = makeRunStore();
   runs.forEach((r) => runStore.store?.push(r)); // populate initial runs if needed
 
+  const checkRunStore = {
+    store: [],
+    async create(doc) {
+      const created = { _id: `cr-${checkRunStore.store.length + 1}`, ...doc, createdAt: new Date() };
+      checkRunStore.store.push(created);
+      return created;
+    },
+    async findOne(filter = {}) {
+      return checkRunStore.store.find((item) => Object.entries(filter).every(([k, v]) => String(item[k]) === String(v))) || null;
+    },
+  };
+
   const app = createApp({
     databaseConnected: () => dbUp,
     suiteModel: suiteStore,
     suiteRunModel: runStore,
+    checkRunModel: checkRunStore,
     contractModel: makeContractStore(contracts, contractLookupError),
     performLiveRequest: performRequest ?? (() => Promise.resolve({ status: 200, statusText: "OK", headers: {}, contentType: "application/json", body: "{}", size: 2, elapsed: 0 })),
   });

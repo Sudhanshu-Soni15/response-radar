@@ -40,17 +40,23 @@ async function runEndpoint(contract, performRequest) {
     contractId: String(contract.id ?? contract._id ?? ""),
     contractName: contract.name,
     url: contract.url,
+    method: contract.method || "GET",
     durationMs: null,
     status: "skipped",          // will be overwritten
     requestStatus: "skipped",
     httpStatus: null,
     httpStatusText: null,
     responseTimeMs: null,
+    responseSizeBytes: null,
+    bodyKind: null,
     contentType: null,
     isJson: false,
     requestError: null,
     // Structural comparison
     hasBaseline: false,
+    baselineVersionId: contract.baselineVersionId ? String(contract.baselineVersionId) : null,
+    baselineVersion: typeof contract.baselineVersion === "number" ? contract.baselineVersion : null,
+    baselineReferenceType: contract.baselineReferenceType || "none",
     structuralChanges: null,    // { changes[], summary }
     structuralStatus: "skipped",
     // Contract validation
@@ -109,14 +115,27 @@ async function runEndpoint(contract, performRequest) {
   result.httpStatus = rawResp.status;
   result.httpStatusText = rawResp.statusText;
   result.contentType = rawResp.contentType || null;
+  result.responseSizeBytes = typeof rawResp.size === "number" && Number.isFinite(rawResp.size)
+    ? rawResp.size
+    : (typeof rawResp.body === "string" ? Buffer.byteLength(rawResp.body, "utf8") : null);
 
   // ── Parse JSON ────────────────────────────────────────────────────────────
   let parsed = null;
   try {
     parsed = JSON.parse(rawResp.body);
     result.isJson = true;
+    result.bodyKind = parsed !== null && typeof parsed === "object"
+      ? "structured-json"
+      : "json-primitive";
   } catch {
     result.isJson = false;
+    const rawText = typeof rawResp.body === "string" ? rawResp.body : "";
+    const declaresJson = /json/i.test(result.contentType || "");
+    result.bodyKind = rawText.trim().length === 0
+      ? "empty"
+      : declaresJson
+        ? "malformed-json"
+        : "non-json";
   }
 
   // ── HTTP error check ──────────────────────────────────────────────────────

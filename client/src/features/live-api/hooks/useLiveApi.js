@@ -27,6 +27,7 @@ import {
   saveContractBaselineApi,
   saveContractRulesApi,
   updateContractLastComparison,
+  validateEndpointResponseApi,
   validateResponseApi,
 } from "../api";
 import {
@@ -626,6 +627,11 @@ export function useLiveApi({
         )
       : null;
     const recordName = `Live API: ${resp.endpointName || endpointName.trim() || liveBaseline.name}`;
+    const isAtlasEndpoint = Boolean(
+      database === "Database Connected" &&
+        liveBaseline.contractId &&
+        !isLocalEndpointId(liveBaseline.contractId),
+    );
     const snapshot = {
       contractId: liveBaseline.contractId || null,
       databaseMode: database,
@@ -636,6 +642,20 @@ export function useLiveApi({
         baseline: liveBaseline.body,
         latest: resp.parsed,
         validationRules: capturedRules || undefined,
+        ...(isAtlasEndpoint
+          ? {
+              endpointId: liveBaseline.contractId,
+              requestUrl: resp.url,
+              httpStatus: resp.status ?? null,
+              contentType: resp.contentType || null,
+              responseTimeMs:
+                typeof resp.elapsed === "number" ? resp.elapsed : null,
+              responseSizeBytes:
+                typeof resp.size === "number" ? resp.size : null,
+              bodyKind: resp.bodyKind || "structured-json",
+              responseId: resp.responseId ?? null,
+            }
+          : {}),
       },
       context: {
         baselineName: liveBaseline.name,
@@ -892,10 +912,22 @@ export function useLiveApi({
 
   const runValidation = async () => {
     if (!resp?.isStructuredJson || !localRules) return;
+    const isAtlasTarget = Boolean(
+      database === "Database Connected" &&
+        sameSelectedUrl &&
+        liveBaseline?.contractId &&
+        !isLocalEndpointId(liveBaseline.contractId),
+    );
     const snapshot = {
-      contractId: sameSelectedUrl ? liveBaseline?.contractId || null : null,
+      isAtlasTarget,
+      contractId: isAtlasTarget ? liveBaseline.contractId : null,
       localId: sameSelectedUrl ? liveBaseline?.id || null : null,
       url: resp.url,
+      httpStatus: resp.status ?? null,
+      contentType: resp.contentType || null,
+      responseTimeMs: typeof resp.elapsed === "number" ? resp.elapsed : null,
+      responseSizeBytes: typeof resp.size === "number" ? resp.size : null,
+      bodyKind: resp.bodyKind || "structured-json",
       responseId: resp.responseId ?? null,
       body: resp.parsed,
       rules: cloneRules(localRules),
@@ -912,6 +944,24 @@ export function useLiveApi({
         }
       },
       execute: async (captured) => {
+        if (captured.isAtlasTarget && captured.contractId) {
+          const { ok, data: d } = await validateEndpointResponseApi({
+            contractId: captured.contractId,
+            response: captured.body,
+            rules: captured.rules,
+            requestUrl: captured.url,
+            httpStatus: captured.httpStatus,
+            contentType: captured.contentType,
+            responseTimeMs: captured.responseTimeMs,
+            responseSizeBytes: captured.responseSizeBytes,
+            bodyKind: captured.bodyKind,
+            responseId: captured.responseId,
+          });
+          if (!ok || !d.success) {
+            throw new Error(d.error || "Validation failed.");
+          }
+          return d;
+        }
         const d = await validateResponseApi(captured.body, captured.rules);
         if (!d.success) {
           throw new Error(d.error || "Validation failed.");

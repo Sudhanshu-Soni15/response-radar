@@ -245,6 +245,7 @@ export function App() {
         <HistoryPage
           history={history}
           storage={storage}
+          database={database}
           onView={viewComparison}
           onHistoryCleared={() => setHistory([])}
           onClearError={setCompareError}

@@ -159,6 +159,38 @@ export async function validateResponseApi(response, rules) {
   return data;
 }
 
+export async function validateEndpointResponseApi({
+  contractId,
+  response,
+  rules,
+  requestUrl,
+  httpStatus = null,
+  contentType = null,
+  responseTimeMs = null,
+  responseSizeBytes = null,
+  bodyKind = "structured-json",
+  responseId = null,
+}) {
+  const body = {
+    response,
+    rules,
+    requestUrl,
+    httpStatus,
+    contentType,
+    responseTimeMs,
+    responseSizeBytes,
+    bodyKind,
+    responseId,
+  };
+  const r = await fetch(`${API_URL}/api/contracts/${contractId}/validate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const { ok, data } = await parseApiResponse(r);
+  return { ok, data };
+}
+
 export async function saveContractRulesApi(contractId, validationRules) {
   const r = await fetch(`${API_URL}/api/contracts/${contractId}`, {
     method: "PUT",

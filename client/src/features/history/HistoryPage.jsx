@@ -6,10 +6,12 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { ConfirmClearModal } from "../../components/ui/Modal";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { clearAtlasComparisons } from "./api";
+import { CheckRunsSection } from "./components/CheckRunsSection";
 
 export function HistoryPage({
   history,
   storage,
+  database,
   onView,
   onHistoryCleared,
   onClearError,
@@ -62,6 +64,7 @@ export function HistoryPage({
           />
         </Card>
       )}
+      <CheckRunsSection database={database} />
       {confirmClear && (
         <ConfirmClearModal
           onCancel={() => setConfirmClear(false)}

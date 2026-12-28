@@ -40,6 +40,10 @@ async function withApp({ suites = [], runs = [], dbUp = true } = {}, run) {
     databaseConnected: () => dbUp,
     suiteModel: suiteStore,
     suiteRunModel: runStore,
+    checkRunModel: {
+      create: (data) => Promise.resolve({ _id: `cr-${Math.random().toString(36).slice(2)}`, ...data, createdAt: new Date() }),
+      findOne: () => Promise.resolve(null),
+    },
     contractModel: { find: () => ({ lean: () => Promise.resolve([]) }) },
     performLiveRequest: () => Promise.resolve({
       status: 200, statusText: "OK", headers: {}, contentType: "application/json",

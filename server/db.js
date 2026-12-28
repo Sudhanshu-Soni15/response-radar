@@ -133,6 +133,134 @@ const suiteRunSchema = new mongoose.Schema({
 }, { timestamps: true, versionKey: false });
 export const SuiteRun = mongoose.models.SuiteRun || mongoose.model("SuiteRun", suiteRunSchema);
 
+export const ALLOWED_CHECK_RUN_SOURCES = Object.freeze(["live-api", "test-suite"]);
+export const ALLOWED_CHECK_RUN_OPERATIONS = Object.freeze([
+  "live-structural",
+  "live-validation",
+  "suite-endpoint",
+]);
+export const ALLOWED_CHECK_RUN_BASELINE_TYPES = Object.freeze([
+  "versioned",
+  "legacy",
+  "none",
+]);
+export const ALLOWED_CHECK_RUN_STRUCTURAL_STATUSES = Object.freeze([
+  "passed",
+  "changed",
+  "skipped",
+  "not-run",
+]);
+export const ALLOWED_CHECK_RUN_VALIDATION_STATUSES = Object.freeze([
+  "passed",
+  "warning",
+  "failed",
+  "skipped",
+  "not-run",
+]);
+export const ALLOWED_CHECK_RUN_OUTCOMES = Object.freeze([
+  "passed",
+  "warning",
+  "failed",
+  "skipped",
+  "error",
+]);
+
+const checkRunSchema = new mongoose.Schema({
+  endpointId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Contract",
+    required: true,
+    immutable: true,
+  },
+  endpointName: { type: String, trim: true, maxlength: 140, default: "", immutable: true },
+  source: { type: String, enum: ALLOWED_CHECK_RUN_SOURCES, required: true, immutable: true },
+  operation: { type: String, enum: ALLOWED_CHECK_RUN_OPERATIONS, required: true, immutable: true },
+  suiteId: { type: String, default: null, immutable: true },
+  suiteRunId: { type: String, default: null, immutable: true },
+  responseCorrelationId: { type: String, default: null, maxlength: 128, immutable: true },
+  executedAt: { type: Date, required: true, immutable: true },
+
+  // Request & response metadata (no auth headers, cookies, or raw response body)
+  method: { type: String, default: "GET", maxlength: 16, immutable: true },
+  requestUrl: { type: String, required: true, maxlength: 2048, immutable: true },
+  httpStatus: { type: Number, default: null, immutable: true },
+  contentType: { type: String, default: null, maxlength: 256, immutable: true },
+  responseTimeMs: { type: Number, default: null, immutable: true },
+  bodyKind: { type: String, default: null, maxlength: 64, immutable: true },
+  responseSizeBytes: { type: Number, default: null, immutable: true },
+
+  // Point-in-time baseline reference captured at execution time
+  baselineVersionId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "BaselineVersion",
+    default: null,
+    immutable: true,
+  },
+  baselineVersion: { type: Number, default: null, immutable: true },
+  baselineReferenceType: {
+    type: String,
+    enum: ALLOWED_CHECK_RUN_BASELINE_TYPES,
+    default: "none",
+    required: true,
+    immutable: true,
+  },
+  baselineCapturedUrl: { type: String, default: null, maxlength: 2048, immutable: true },
+
+  // Structural comparison snapshot
+  structuralStatus: {
+    type: String,
+    enum: ALLOWED_CHECK_RUN_STRUCTURAL_STATUSES,
+    default: "not-run",
+    required: true,
+    immutable: true,
+  },
+  structuralChanges: { type: mongoose.Schema.Types.Mixed, default: null, immutable: true },
+  structuralSummary: { type: mongoose.Schema.Types.Mixed, default: null, immutable: true },
+  structuralSkipReason: { type: String, default: null, maxlength: 500, immutable: true },
+
+  // Validation rules snapshot & result
+  validationStatus: {
+    type: String,
+    enum: ALLOWED_CHECK_RUN_VALIDATION_STATUSES,
+    default: "not-run",
+    required: true,
+    immutable: true,
+  },
+  validationConfigured: { type: Boolean, default: null, immutable: true },
+  validationRulesSnapshot: { type: mongoose.Schema.Types.Mixed, default: null, immutable: true },
+  validationRulesRedacted: { type: Boolean, default: false, immutable: true },
+  validationIssues: { type: mongoose.Schema.Types.Mixed, default: null, immutable: true },
+  validationSummary: { type: mongoose.Schema.Types.Mixed, default: null, immutable: true },
+  validationSkipReason: { type: String, default: null, maxlength: 500, immutable: true },
+
+  // Deterministic overall outcome
+  outcome: { type: String, enum: ALLOWED_CHECK_RUN_OUTCOMES, required: true, immutable: true },
+  reason: { type: String, default: null, maxlength: 500, immutable: true },
+  requestError: { type: String, default: null, maxlength: 500, immutable: true },
+  truncated: { type: Boolean, default: false, immutable: true },
+}, {
+  timestamps: { createdAt: true, updatedAt: false },
+  versionKey: false,
+});
+
+// 1. Per-endpoint CheckRun history ordered newest-first.
+checkRunSchema.index({ endpointId: 1, executedAt: -1 });
+// 2. Enforces idempotent suite evidence: at most one CheckRun per endpoint per SuiteRun.
+checkRunSchema.index(
+  { suiteRunId: 1, endpointId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      source: "test-suite",
+      suiteRunId: { $type: "string" },
+    },
+  },
+);
+// 3. Global recent CheckRuns feed in History UI.
+checkRunSchema.index({ executedAt: -1 });
+
+export const CheckRun = mongoose.models.CheckRun || mongoose.model("CheckRun", checkRunSchema);
+
 export const isDatabaseConfigured = (uri = process.env.MONGODB_URI) => Boolean(uri);
 export const isDatabaseConnected = (mongooseInstance = mongoose) => mongooseInstance.connection.readyState === 1;
 

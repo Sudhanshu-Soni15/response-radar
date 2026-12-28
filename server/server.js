@@ -4,9 +4,12 @@ import dotenv from "dotenv";
 import mongoose from "mongoose";
 import { fileURLToPath } from "node:url";
 import {
+  ALLOWED_CHECK_RUN_OUTCOMES,
+  ALLOWED_CHECK_RUN_SOURCES,
   ALLOWED_ENDPOINT_METHODS,
   ALLOWED_ENDPOINT_STATUSES,
   BaselineVersion,
+  CheckRun,
   Comparison,
   Contract,
   Suite,
@@ -17,6 +20,18 @@ import {
   isDatabaseConfigured,
   isDatabaseConnected,
 } from "./db.js";
+import {
+  deriveBaselineReference,
+  deriveCheckRunOutcome,
+  mapStructuralStatus,
+  persistSuiteCheckRuns,
+  recordCheckRun,
+  sanitizeRequestUrl,
+  sanitizeStructuralChanges,
+  sanitizeValidationIssues,
+  sanitizeValidationRulesSnapshot,
+  serializeCheckRun,
+} from "./check-run-service.js";
 import {
   BaselineServiceError,
   clearActiveBaseline,
@@ -195,7 +210,7 @@ const serializeContract = (item) => {
   };
 };
 
-export function createApp({ model = Comparison, contractModel = Contract, baselineVersionModel = BaselineVersion, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
+export function createApp({ model = Comparison, contractModel = Contract, baselineVersionModel = BaselineVersion, checkRunModel = CheckRun, suiteModel = Suite, suiteRunModel = SuiteRun, databaseConnected = isDatabaseConnected, performLiveRequest = executeLiveRequest, allowedOrigins = configuredFrontendOrigins(), liveRequestRateLimit = 30, liveRequestRateWindowMs = 60_000 } = {}) {
   const app = express();
   app.use(cors({ origin: allowedOrigins }));
   app.use(express.json({ limit: "1mb" }));
@@ -234,8 +249,26 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
 
   app.post("/api/comparisons", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable. This comparison was not saved to Atlas." });
+    const rawEndpointId = req.body?.endpointId;
+    if (rawEndpointId !== undefined && rawEndpointId !== null && String(rawEndpointId).startsWith("local-")) {
+      return res.status(400).json({ success: false, error: "Local endpoint IDs cannot be persisted to Atlas CheckRun history." });
+    }
     try {
       const payload = parseComparisonPayload(req.body);
+      let linkedContract = null;
+      if (rawEndpointId !== undefined && rawEndpointId !== null && String(rawEndpointId).trim() !== "") {
+        linkedContract = await contractModel.findById(String(rawEndpointId).trim()).lean();
+        if (!linkedContract) return res.status(404).json({ success: false, error: "Contract not found." });
+        if (req.body?.requestUrl !== undefined && req.body?.requestUrl !== null) {
+          if (!isValidHttpUrl(req.body.requestUrl) || normalizeEndpointUrl(req.body.requestUrl) !== normalizeEndpointUrl(linkedContract.url)) {
+            return res.status(400).json({ success: false, error: "Request URL does not match this endpoint's registered URL." });
+          }
+        }
+      }
+
+      const baselineRef = linkedContract
+        ? deriveBaselineReference(linkedContract, { usedBaseline: true })
+        : null;
       const result = compareResponses(payload.baseline, payload.latest, payload.validationRules);
       const comparison = await model.create({
         name: payload.name,
@@ -244,8 +277,90 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
         latest: payload.latest,
         result,
       });
-      return res.status(201).json({ success: true, comparison: serializeComparison(comparison) });
-    } catch (error) { return res.status(400).json({ success: false, error: error.message || "Comparison could not be saved." }); }
+
+      let checkRun = null;
+      let checkRunError = null;
+      if (linkedContract) {
+        try {
+          const hasServerBaseline = hasStructuredBaseline(linkedContract.baseline);
+          const authoritativeStruct = hasServerBaseline
+            ? compareResponses(linkedContract.baseline, payload.latest, payload.validationRules)
+            : null;
+          const structuralStatus = mapStructuralStatus(authoritativeStruct, hasServerBaseline);
+          const structInfo = sanitizeStructuralChanges(authoritativeStruct);
+          const httpStatus = req.body?.httpStatus !== undefined ? normalizeHttpStatus(req.body.httpStatus) : null;
+          const contentType = req.body?.contentType !== undefined ? normalizeContentType(req.body.contentType) : null;
+          const responseTimeMs = typeof req.body?.responseTimeMs === "number" && Number.isFinite(req.body.responseTimeMs) && req.body.responseTimeMs >= 0
+            ? req.body.responseTimeMs
+            : null;
+          const responseSizeBytes = typeof req.body?.responseSizeBytes === "number" && Number.isFinite(req.body.responseSizeBytes) && req.body.responseSizeBytes >= 0
+            ? req.body.responseSizeBytes
+            : null;
+          const bodyKind = typeof req.body?.bodyKind === "string" ? req.body.bodyKind.slice(0, 64) : "structured-json";
+          const responseCorrelationId = req.body?.responseId !== undefined && req.body?.responseId !== null
+            ? String(req.body.responseId).slice(0, 128)
+            : null;
+          const outcome = deriveCheckRunOutcome({
+            endpointStatus: "active",
+            httpStatus,
+            structuralStatus,
+            structuralSummary: structInfo.structuralSummary,
+            validationStatus: "not-run",
+          });
+          const rulesInfo = sanitizeValidationRulesSnapshot(payload.validationRules);
+          const { doc } = await recordCheckRun({
+            checkRunModel,
+            data: {
+              endpointId: linkedContract._id,
+              endpointName: linkedContract.name || "",
+              source: "live-api",
+              operation: "live-structural",
+              suiteId: null,
+              suiteRunId: null,
+              responseCorrelationId,
+              executedAt: new Date(),
+              method: linkedContract.method || "GET",
+              requestUrl: sanitizeRequestUrl(req.body?.requestUrl || linkedContract.url),
+              httpStatus,
+              contentType,
+              responseTimeMs,
+              bodyKind,
+              responseSizeBytes,
+              ...baselineRef,
+              structuralStatus,
+              structuralChanges: structInfo.structuralChanges,
+              structuralSummary: structInfo.structuralSummary,
+              structuralSkipReason: hasServerBaseline ? null : "No approved baseline exists for this endpoint.",
+              validationStatus: "not-run",
+              validationConfigured: null,
+              validationRulesSnapshot: rulesInfo.rules,
+              validationRulesRedacted: rulesInfo.redacted,
+              validationIssues: null,
+              validationSummary: null,
+              validationSkipReason: null,
+              outcome,
+              reason: hasServerBaseline ? null : "No approved baseline exists for this endpoint.",
+              requestError: null,
+              truncated: Boolean(structInfo.truncated || rulesInfo.truncated),
+            },
+          });
+          checkRun = serializeCheckRun(doc);
+        } catch (err) {
+          checkRunError = err?.message || "CheckRun evidence could not be saved.";
+        }
+      }
+
+      return res.status(201).json({
+        success: true,
+        comparison: serializeComparison(comparison),
+        ...(checkRun ? { checkRun } : {}),
+        ...(checkRunError ? { checkRunError } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BaselineServiceError) return res.status(error.statusCode).json({ success: false, error: error.message });
+      if (error.name === "CastError") return res.status(400).json({ success: false, error: "Invalid endpoint ID." });
+      return res.status(400).json({ success: false, error: error.message || "Comparison could not be saved." });
+    }
   });
 
   app.delete("/api/comparisons", async (req, res) => {
@@ -577,20 +692,106 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
 
   app.post("/api/contracts/:id/validate", async (req, res) => {
     if (!databaseConnected()) return res.status(503).json({ success: false, error: "Database is unavailable." });
-    const { response } = req.body ?? {};
+    if (String(req.params.id).startsWith("local-")) {
+      return res.status(400).json({ success: false, error: "Local endpoint IDs cannot be validated via Atlas CheckRun routes." });
+    }
+    const { response, rules: suppliedRules } = req.body ?? {};
     if (response === undefined) return res.status(400).json({ success: false, error: "A response payload is required." });
     try {
       const contract = await contractModel.findById(req.params.id).lean();
       if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
-      const { httpStatus, payload } = evaluateContractValidation(response, contract.validationRules, {
+      if (req.body?.requestUrl !== undefined && req.body?.requestUrl !== null) {
+        if (!isValidHttpUrl(req.body.requestUrl) || normalizeEndpointUrl(req.body.requestUrl) !== normalizeEndpointUrl(contract.url)) {
+          return res.status(400).json({ success: false, error: "Request URL does not match this endpoint's registered URL." });
+        }
+      }
+      const rulesToEvaluate = suppliedRules !== undefined ? suppliedRules : contract.validationRules;
+      const { httpStatus: evalHttpStatus, payload } = evaluateContractValidation(response, rulesToEvaluate, {
         rulesLabel: "validationRules",
         emptyMessage: "No validation rules are configured for this endpoint.",
       });
-      if (httpStatus === 200) {
-        return res.json({ contractName: contract.name, ...payload });
+      if (evalHttpStatus !== 200) {
+        return res.status(evalHttpStatus).json(payload);
       }
-      return res.status(httpStatus).json(payload);
-    } catch (error) { return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Validation could not be completed." }); }
+
+      let checkRun = null;
+      let checkRunError = null;
+      try {
+        const rulesInfo = sanitizeValidationRulesSnapshot(rulesToEvaluate);
+        const valInfo = sanitizeValidationIssues(payload);
+        const targetHttpStatus = req.body?.httpStatus !== undefined ? normalizeHttpStatus(req.body.httpStatus) : null;
+        const contentType = req.body?.contentType !== undefined ? normalizeContentType(req.body.contentType) : null;
+        const responseTimeMs = typeof req.body?.responseTimeMs === "number" && Number.isFinite(req.body.responseTimeMs) && req.body.responseTimeMs >= 0
+          ? req.body.responseTimeMs
+          : null;
+        const responseSizeBytes = typeof req.body?.responseSizeBytes === "number" && Number.isFinite(req.body.responseSizeBytes) && req.body.responseSizeBytes >= 0
+          ? req.body.responseSizeBytes
+          : null;
+        const bodyKind = typeof req.body?.bodyKind === "string" ? req.body.bodyKind.slice(0, 64) : "structured-json";
+        const responseCorrelationId = req.body?.responseId !== undefined && req.body?.responseId !== null
+          ? String(req.body.responseId).slice(0, 128)
+          : null;
+        const validationStatus = payload.status || "skipped";
+        const outcome = deriveCheckRunOutcome({
+          endpointStatus: "active",
+          httpStatus: targetHttpStatus,
+          structuralStatus: "not-run",
+          validationStatus,
+        });
+        const { doc } = await recordCheckRun({
+          checkRunModel,
+          data: {
+            endpointId: contract._id,
+            endpointName: contract.name || "",
+            source: "live-api",
+            operation: "live-validation",
+            suiteId: null,
+            suiteRunId: null,
+            responseCorrelationId,
+            executedAt: new Date(),
+            method: contract.method || "GET",
+            requestUrl: sanitizeRequestUrl(req.body?.requestUrl || contract.url),
+            httpStatus: targetHttpStatus,
+            contentType,
+            responseTimeMs,
+            bodyKind,
+            responseSizeBytes,
+            baselineVersionId: null,
+            baselineVersion: null,
+            baselineReferenceType: "none",
+            baselineCapturedUrl: null,
+            structuralStatus: "not-run",
+            structuralChanges: null,
+            structuralSummary: null,
+            structuralSkipReason: null,
+            validationStatus,
+            validationConfigured: Boolean(payload.configured),
+            validationRulesSnapshot: rulesInfo.rules,
+            validationRulesRedacted: rulesInfo.redacted,
+            validationIssues: valInfo.validationIssues,
+            validationSummary: valInfo.validationSummary,
+            validationSkipReason: payload.configured ? null : (payload.message || "No validation rules are configured for this endpoint."),
+            outcome,
+            reason: payload.configured ? null : (payload.message || "No validation rules are configured for this endpoint."),
+            requestError: null,
+            truncated: Boolean(rulesInfo.truncated || valInfo.truncated),
+          },
+        });
+        checkRun = serializeCheckRun(doc);
+      } catch (err) {
+        checkRunError = err?.message || "CheckRun evidence could not be saved.";
+      }
+
+      return res.json({
+        contractName: contract.name,
+        ...payload,
+        ...(checkRun ? { checkRun } : {}),
+        ...(checkRunError ? { checkRunError } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BaselineServiceError) return res.status(error.statusCode).json({ success: false, error: error.message });
+      return res.status(error.name === "CastError" ? 400 : 500).json({ success: false, error: error.name === "CastError" ? "Invalid contract ID." : "Validation could not be completed." });
+    }
   });
 
   app.post("/api/validate", (req, res) => {
@@ -820,10 +1021,15 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
         if (!contract) return { id, name: "Unavailable contract", missingReason: lookupError
           ? `Contract lookup unavailable: ${lookupError.message || "database lookup failed"}`
           : `Contract ${id} was deleted or could not be found.` };
+        const ref = deriveBaselineReference(contract, { usedBaseline: true });
         return {
           id: String(contract._id), name: contract.name, url: contract.url,
+          method: contract.method || "GET",
           status: contract.status || "active",
           baseline: contract.baseline ?? null,
+          baselineVersionId: ref.baselineVersionId ? String(ref.baselineVersionId) : null,
+          baselineVersion: ref.baselineVersion,
+          baselineReferenceType: ref.baselineReferenceType,
           validationRules: contract.validationRules ?? null,
         };
       });
@@ -839,11 +1045,198 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
         results: runResult.results,
       });
 
-      return res.json({ success: true, run: serializeRun(runDoc) });
+      let checkRunsMeta;
+      try {
+        checkRunsMeta = await persistSuiteCheckRuns({
+          checkRunModel,
+          suiteId: req.params.id,
+          suiteRunId: String(runDoc._id),
+          results: runResult.results,
+          contractsById: map,
+          executedAt: runDoc.createdAt || new Date(),
+        });
+      } catch (err) {
+        checkRunsMeta = {
+          createdCount: 0,
+          existingCount: 0,
+          skippedInvalidCount: 0,
+          errorCount: runResult.results.length,
+          errors: [{ error: err?.message || "CheckRun persistence failed." }],
+          checkRunIdsByEndpointId: {},
+          retryAvailable: true,
+        };
+      }
+
+      return res.json({ success: true, run: serializeRun(runDoc), checkRuns: checkRunsMeta });
     } catch (error) {
       return castGuard(error, res);
     } finally {
       runningIds.delete(req.params.id);
+    }
+  });
+
+  // ── Read-only CheckRun history & idempotent suite-run retry ──────────────
+  function parseCheckRunFilters(query = {}) {
+    const filter = {};
+    if (query.source !== undefined && query.source !== "") {
+      if (typeof query.source !== "string" || !ALLOWED_CHECK_RUN_SOURCES.includes(query.source.trim())) {
+        throw new BaselineServiceError(400, `Invalid source filter "${String(query.source)}". Allowed: ${ALLOWED_CHECK_RUN_SOURCES.join(", ")}.`);
+      }
+      filter.source = query.source.trim();
+    }
+    if (query.outcome !== undefined && query.outcome !== "") {
+      if (typeof query.outcome !== "string" || !ALLOWED_CHECK_RUN_OUTCOMES.includes(query.outcome.trim())) {
+        throw new BaselineServiceError(400, `Invalid outcome filter "${String(query.outcome)}". Allowed: ${ALLOWED_CHECK_RUN_OUTCOMES.join(", ")}.`);
+      }
+      filter.outcome = query.outcome.trim();
+    }
+    const rawPage = query.page ?? "1";
+    const rawLimit = query.limit ?? "20";
+    if (typeof rawPage !== "string" || !/^\d+$/.test(rawPage)) {
+      throw new BaselineServiceError(400, "page must be a positive integer.");
+    }
+    if (typeof rawLimit !== "string" || !/^\d+$/.test(rawLimit)) {
+      throw new BaselineServiceError(400, "limit must be an integer between 1 and 100.");
+    }
+    const page = Number(rawPage);
+    const limit = Number(rawLimit);
+    if (!Number.isSafeInteger(page) || page < 1) {
+      throw new BaselineServiceError(400, "page must be a positive integer.");
+    }
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      throw new BaselineServiceError(400, "limit must be an integer between 1 and 100.");
+    }
+    return { filter, page, limit, skip: (page - 1) * limit };
+  }
+
+  async function queryCheckRunPage(filter, { page, limit, skip }) {
+    const listQuery = checkRunModel.find(filter).sort({ executedAt: -1 });
+    const skipped = typeof listQuery.skip === "function" ? listQuery.skip(skip) : listQuery;
+    const limited = typeof skipped.limit === "function" ? skipped.limit(limit) : skipped;
+    const itemsPromise = typeof limited.lean === "function" ? limited.lean() : limited;
+    const countPromise = typeof checkRunModel.countDocuments === "function"
+      ? checkRunModel.countDocuments(filter)
+      : Promise.resolve(itemsPromise).then((rows) => rows.length);
+    const [items, total] = await Promise.all([itemsPromise, countPromise]);
+    return {
+      success: true,
+      checkRuns: (Array.isArray(items) ? items : []).map(serializeCheckRun),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  app.get("/api/check-runs", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const { filter, page, limit, skip } = parseCheckRunFilters(req.query);
+      if (req.query?.endpointId !== undefined && req.query.endpointId !== "") {
+        const eid = String(req.query.endpointId).trim();
+        if (eid.startsWith("local-")) {
+          return res.status(400).json({ success: false, error: "Local endpoint IDs are not stored in Atlas CheckRun history." });
+        }
+        if (!mongoose.isValidObjectId(eid)) {
+          return res.status(400).json({ success: false, error: "Invalid endpointId filter." });
+        }
+        filter.endpointId = eid;
+      }
+      return res.json(await queryCheckRunPage(filter, { page, limit, skip }));
+    } catch (error) {
+      if (error instanceof BaselineServiceError) return res.status(error.statusCode).json({ success: false, error: error.message });
+      return castGuard(error, res);
+    }
+  });
+
+  app.get("/api/contracts/:id/check-runs", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    if (String(req.params.id).startsWith("local-")) {
+      return res.status(400).json({ success: false, error: "Local endpoint IDs are not stored in Atlas CheckRun history." });
+    }
+    try {
+      const contract = await contractModel.findById(req.params.id).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      const { filter, page, limit, skip } = parseCheckRunFilters(req.query);
+      filter.endpointId = contract._id;
+      return res.json({
+        endpointId: String(contract._id),
+        ...(await queryCheckRunPage(filter, { page, limit, skip })),
+      });
+    } catch (error) {
+      if (error instanceof BaselineServiceError) return res.status(error.statusCode).json({ success: false, error: error.message });
+      return castGuard(error, res);
+    }
+  });
+
+  app.get("/api/contracts/:id/check-runs/:checkRunId", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    if (String(req.params.id).startsWith("local-") || String(req.params.checkRunId).startsWith("local-")) {
+      return res.status(400).json({ success: false, error: "Local IDs are not stored in Atlas CheckRun history." });
+    }
+    try {
+      const contract = await contractModel.findById(req.params.id).lean();
+      if (!contract) return res.status(404).json({ success: false, error: "Contract not found." });
+      const doc = await checkRunModel.findOne({ _id: req.params.checkRunId, endpointId: contract._id }).lean();
+      if (!doc) return res.status(404).json({ success: false, error: "CheckRun not found for this endpoint." });
+      return res.json({ success: true, checkRun: serializeCheckRun(doc) });
+    } catch (error) {
+      return castGuard(error, res);
+    }
+  });
+
+  app.get("/api/check-runs/:id", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    if (String(req.params.id).startsWith("local-")) {
+      return res.status(400).json({ success: false, error: "Local IDs are not stored in Atlas CheckRun history." });
+    }
+    try {
+      const query = { _id: req.params.id };
+      if (req.query?.endpointId !== undefined && req.query.endpointId !== "") {
+        const eid = String(req.query.endpointId).trim();
+        if (eid.startsWith("local-")) return res.status(400).json({ success: false, error: "Local IDs are not stored in Atlas CheckRun history." });
+        query.endpointId = eid;
+      }
+      const doc = await checkRunModel.findOne(query).lean();
+      if (!doc) return res.status(404).json({ success: false, error: "CheckRun not found." });
+      return res.json({ success: true, checkRun: serializeCheckRun(doc) });
+    } catch (error) {
+      return castGuard(error, res);
+    }
+  });
+
+  app.get("/api/suite-runs/:runId/check-runs", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const runDoc = await suiteRunModel.findById(req.params.runId).lean();
+      if (!runDoc) return res.status(404).json({ success: false, error: "SuiteRun not found." });
+      const listQuery = checkRunModel.find({ source: "test-suite", suiteRunId: String(runDoc._id) }).sort({ executedAt: -1 });
+      const items = typeof listQuery.lean === "function" ? await listQuery.lean() : await listQuery;
+      const checkRuns = (Array.isArray(items) ? items : []).map(serializeCheckRun);
+      return res.json({ success: true, suiteRunId: String(runDoc._id), total: checkRuns.length, checkRuns });
+    } catch (error) {
+      return castGuard(error, res);
+    }
+  });
+
+  app.post("/api/suite-runs/:runId/check-runs/retry", async (req, res) => {
+    if (!databaseConnected()) return dbGuard(res);
+    try {
+      const runDoc = await suiteRunModel.findById(req.params.runId).lean();
+      if (!runDoc) return res.status(404).json({ success: false, error: "SuiteRun not found." });
+      // Idempotently persists CheckRuns from the stored SuiteRun.results[] snapshot
+      // without re-executing any target HTTP request or refetching current Contract state.
+      const checkRunsMeta = await persistSuiteCheckRuns({
+        checkRunModel,
+        suiteId: runDoc.suiteId,
+        suiteRunId: String(runDoc._id),
+        results: runDoc.results || [],
+        contractsById: new Map(),
+        executedAt: runDoc.createdAt || new Date(),
+      });
+      return res.json({ success: true, suiteRunId: String(runDoc._id), checkRuns: checkRunsMeta });
+    } catch (error) {
+      return castGuard(error, res);
     }
   });
 

@@ -159,16 +159,33 @@ function makeSuiteRunModel(initial = []) {
   };
 }
 
+function makeStubCheckRunModel() {
+  const store = [];
+  return {
+    store,
+    async create(doc) {
+      const created = { _id: makeObjectId(), ...doc, createdAt: new Date() };
+      store.push(created);
+      return created;
+    },
+    async findOne(filter = {}) {
+      return store.find((item) => Object.entries(filter).every(([k, v]) => String(item[k]) === String(v))) || null;
+    },
+  };
+}
+
 async function withServer({ contracts = [], versions = [], suites = [], runs = [], performLiveRequest } = {}, run) {
   const contractModel = makeContractModel(contracts);
   const baselineVersionModel = makeBaselineVersionModel(versions);
   const suiteModel = makeSuiteModel(suites);
   const suiteRunModel = makeSuiteRunModel(runs);
+  const checkRunModel = makeStubCheckRunModel();
   const app = createApp({
     contractModel,
     baselineVersionModel,
     suiteModel,
     suiteRunModel,
+    checkRunModel,
     databaseConnected: () => true,
     performLiveRequest: performLiveRequest || (async () => ({
       status: 200,
