@@ -489,3 +489,184 @@ test("18. Out-of-order concurrent saves cannot activate an older version over a 
   assert.equal(contractStore[0].activeBaselineVersion, null);
   assert.equal(contractStore[0].baseline, null);
 });
+
+test("Stage 0C.3.1: legacy PUT with metadata + baseline applies both atomically, preserves unrelated fields, and supports metadata-only/clear", async () => {
+  const endpointId = makeObjectId();
+  await withServer(
+    {
+      contracts: [{
+        _id: endpointId,
+        name: "Original Name",
+        url: "https://api.example.com/mixed",
+        description: "Original description",
+        status: "active",
+        baseline: null,
+        baselineStatus: null,
+        activeBaselineVersionId: null,
+        activeBaselineVersion: null,
+        baselineVersionCounter: 0,
+        baselineOperationRevision: 0,
+        validationRules: null,
+      }],
+    },
+    async (base, { contractStore, versionStore }) => {
+      // 1. Mixed legacy PUT updates metadata AND activates v1 in the same Contract update
+      const mixedRes = await fetch(`${base}/api/contracts/${endpointId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Renamed Endpoint",
+          description: "Updated with v1",
+          baseline: { id: 1 },
+          baselineStatus: 201,
+        }),
+      });
+      assert.equal(mixedRes.status, 200);
+      const mixedData = await mixedRes.json();
+      assert.equal(mixedData.version.version, 1);
+      assert.equal(mixedData.contract.name, "Renamed Endpoint");
+      assert.equal(mixedData.contract.description, "Updated with v1");
+      assert.equal(mixedData.contract.activeBaselineVersion, 1);
+      assert.equal(mixedData.contract.baselineStatus, 201);
+      assert.deepEqual(mixedData.contract.baseline, { id: 1 });
+
+      // 2. Baseline-only PUT preserves unrelated metadata and omitted baselineStatus
+      const baseOnlyRes = await fetch(`${base}/api/contracts/${endpointId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseline: { id: 2 } }),
+      });
+      assert.equal(baseOnlyRes.status, 200);
+      const baseOnlyData = await baseOnlyRes.json();
+      assert.equal(baseOnlyData.version.version, 2);
+      assert.equal(baseOnlyData.contract.name, "Renamed Endpoint");
+      assert.equal(baseOnlyData.contract.description, "Updated with v1");
+      assert.equal(baseOnlyData.contract.baselineStatus, 201);
+
+      // 3. Metadata-only PUT does not create a baseline version
+      const metaOnlyRes = await fetch(`${base}/api/contracts/${endpointId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ description: "Metadata only edit" }),
+      });
+      assert.equal(metaOnlyRes.status, 200);
+      assert.equal(versionStore.length, 2);
+      assert.equal(contractStore[0].description, "Metadata only edit");
+      assert.equal(contractStore[0].activeBaselineVersion, 2);
+
+      // 4. Explicit baseline null clears active pointers/snapshot while retaining versions and counter
+      const clearRes = await fetch(`${base}/api/contracts/${endpointId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ baseline: null }),
+      });
+      assert.equal(clearRes.status, 200);
+      const cleared = (await clearRes.json()).contract;
+      assert.equal(cleared.activeBaselineVersionId, null);
+      assert.equal(cleared.activeBaselineVersion, null);
+      assert.equal(cleared.baseline, null);
+      assert.equal(cleared.baselineStatus, null);
+      assert.equal(cleared.baselineVersionCounter, 2);
+      assert.equal(versionStore.length, 2);
+    },
+  );
+});
+
+test("Stage 0C.3.1: stale legacy PUT with metadata + baseline returns 409 and does NOT apply metadata", async () => {
+  const endpointId = makeObjectId();
+  const stores = makeStores({
+    contracts: [{
+      _id: endpointId,
+      name: "Original Name",
+      url: "https://api.example.com/stale-mixed",
+      description: "Keep me",
+      status: "active",
+      baseline: null,
+      baselineStatus: null,
+      activeBaselineVersionId: null,
+      activeBaselineVersion: null,
+      baselineVersionCounter: 0,
+      baselineOperationRevision: 0,
+      validationRules: [{ path: "id", type: "number", required: true }],
+    }],
+  });
+
+  let releaseStalePut;
+  const staleGate = new Promise((resolve) => { releaseStalePut = resolve; });
+  let staleEnteredCreate;
+  const staleEnteredPromise = new Promise((resolve) => { staleEnteredCreate = resolve; });
+  const originalCreate = stores.baselineVersionModel.create.bind(stores.baselineVersionModel);
+
+  stores.baselineVersionModel.create = async (data) => {
+    const doc = await originalCreate(data);
+    if (data.body?.tag === "stale-put") {
+      staleEnteredCreate();
+      await staleGate;
+    }
+    return doc;
+  };
+
+  const app = createApp({
+    contractModel: stores.contractModel,
+    baselineVersionModel: stores.baselineVersionModel,
+    databaseConnected: () => true,
+  });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // Start legacy PUT carrying both metadata edits and a baseline snapshot
+    const stalePutPromise = fetch(`${base}/api/contracts/${endpointId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "MUST NOT APPLY",
+        description: "MUST NOT APPLY",
+        status: "archived",
+        validationRules: [{ path: "other", type: "string", required: false }],
+        baseline: { id: 1, tag: "stale-put" },
+        baselineStatus: 202,
+      }),
+    });
+
+    await staleEnteredPromise;
+
+    // A canonical POST completes first, reserving v2 and bumping baselineOperationRevision
+    const winnerRes = await fetch(`${base}/api/contracts/${endpointId}/baselines`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        body: { id: 2, tag: "winner" },
+        capturedUrl: "https://api.example.com/stale-mixed",
+        httpStatus: 200,
+      }),
+    });
+    assert.equal(winnerRes.status, 201);
+    assert.equal((await winnerRes.json()).version.version, 2);
+
+    // Now release the older legacy PUT — activation MUST fail with 409 and leave ALL metadata untouched
+    releaseStalePut();
+    const staleRes = await stalePutPromise;
+    assert.equal(staleRes.status, 409);
+    const staleData = await staleRes.json();
+    assert.equal(staleData.success, false);
+    assert.equal(staleData.stale, true);
+
+    const saved = stores.contractStore[0];
+    assert.equal(saved.name, "Original Name");
+    assert.equal(saved.description, "Keep me");
+    assert.equal(saved.status, "active");
+    assert.deepEqual(saved.validationRules, [{ path: "id", type: "number", required: true }]);
+    assert.equal(saved.activeBaselineVersion, 2);
+    assert.equal(saved.baselineStatus, 200);
+    assert.deepEqual(saved.baseline, { id: 2, tag: "winner" });
+    assert.equal(staleData.contract.name, "Original Name");
+    assert.equal(staleData.contract.description, "Keep me");
+    assert.equal(staleData.contract.status, "active");
+    assert.equal(stores.versionStore.length, 2);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
