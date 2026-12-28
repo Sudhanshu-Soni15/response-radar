@@ -1,13 +1,27 @@
 import mongoose from "mongoose";
 import { hasStructuredBaseline } from "./url-identity.js";
+import {
+  LEGACY_RULES_SNAPSHOT_UNAVAILABLE_REASON,
+  MAX_STORED_RULES,
+  MAX_STRING_LENGTH,
+  buildValidationRulesSnapshotMetadata,
+  clampString,
+  redactText,
+  resolveStoredRulesSnapshot,
+  sanitizeValidationRulesSnapshot,
+} from "./rules-snapshot.js";
 
 export const MAX_STORED_CHANGES = 100;
 export const MAX_STORED_ISSUES = 100;
-export const MAX_STORED_RULES = 200;
-export const MAX_STRING_LENGTH = 200;
+export {
+  LEGACY_RULES_SNAPSHOT_UNAVAILABLE_REASON,
+  MAX_STORED_RULES,
+  MAX_STRING_LENGTH,
+  buildValidationRulesSnapshotMetadata,
+  resolveStoredRulesSnapshot,
+  sanitizeValidationRulesSnapshot,
+};
 
-const SENSITIVE_KEY_PATTERN = /(password|passwd|secret|token|api[-_]?key|apikey|authorization|auth|cookie|set[-_]?cookie|credential|private[-_]?key|session[-_]?id|jwt|bearer|ssn|credit[-_]?card)/i;
-const SENSITIVE_VALUE_PATTERN = /(bearer\s+[A-Za-z0-9._~+/=-]{8,}|basic\s+[A-Za-z0-9+/=]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|sk_[A-Za-z0-9]{10,}|pk_[A-Za-z0-9]{10,})/i;
 const SENSITIVE_QUERY_PARAM_PATTERN = /^(token|access_token|id_token|refresh_token|api_?key|key|secret|password|passwd|auth|signature|sig|session|session_?id)$/i;
 
 async function unwrap(queryOrPromise) {
@@ -15,34 +29,6 @@ async function unwrap(queryOrPromise) {
     return queryOrPromise.lean();
   }
   return queryOrPromise;
-}
-
-function clampString(value, maxLen = MAX_STRING_LENGTH) {
-  if (value === null || value === undefined) return { value: null, truncated: false };
-  const text = String(value);
-  if (text.length <= maxLen) return { value: text, truncated: false };
-  return { value: text.slice(0, maxLen) + "…", truncated: true };
-}
-
-function isSensitivePath(path) {
-  if (typeof path !== "string" || !path) return false;
-  return path
-    .split(/[.\[\]]+/)
-    .filter(Boolean)
-    .some((segment) => SENSITIVE_KEY_PATTERN.test(segment));
-}
-
-function redactText(value, pathHint = "") {
-  if (value === null || value === undefined) return { value: null, redacted: false, truncated: false };
-  if (isSensitivePath(pathHint)) return { value: "[REDACTED]", redacted: true, truncated: false };
-  const raw = typeof value === "string" ? value : (() => {
-    try { return JSON.stringify(value); } catch { return String(value); }
-  })();
-  if (SENSITIVE_VALUE_PATTERN.test(raw)) {
-    return { value: "[REDACTED]", redacted: true, truncated: false };
-  }
-  const clamped = clampString(raw, MAX_STRING_LENGTH);
-  return { value: clamped.value, redacted: false, truncated: clamped.truncated };
 }
 
 /**
@@ -71,62 +57,6 @@ export function sanitizeRequestUrl(rawUrl) {
   } catch {
     return clampString(trimmed, 2048).value || "";
   }
-}
-
-/**
- * Deep-clones validation rules used at execution time, redacting literal
- * allowedValues when the path or value looks sensitive.
- */
-export function sanitizeValidationRulesSnapshot(rawRules) {
-  if (rawRules === null || rawRules === undefined || (Array.isArray(rawRules) && rawRules.length === 0)) {
-    return { rules: null, redacted: false, truncated: false };
-  }
-  if (!Array.isArray(rawRules)) {
-    const info = redactText(String(rawRules));
-    return {
-      rules: { malformedType: typeof rawRules, value: info.value },
-      redacted: info.redacted,
-      truncated: info.truncated,
-    };
-  }
-
-  let redacted = false;
-  let truncated = rawRules.length > MAX_STORED_RULES;
-  const slice = rawRules.slice(0, MAX_STORED_RULES).map((rule) => {
-    if (!rule || typeof rule !== "object" || Array.isArray(rule)) {
-      return rule === null ? null : typeof rule;
-    }
-    const path = typeof rule.path === "string" ? rule.path : rule.path ?? null;
-    const sensitive = isSensitivePath(typeof path === "string" ? path : "");
-    let allowedValues = null;
-    if (Array.isArray(rule.allowedValues)) {
-      if (sensitive) {
-        redacted = true;
-        allowedValues = ["[REDACTED]"];
-      } else {
-        allowedValues = rule.allowedValues.slice(0, 20).map((entry) => {
-          const checked = redactText(entry, "");
-          if (checked.redacted) redacted = true;
-          if (checked.truncated) truncated = true;
-          if (checked.redacted) return "[REDACTED]";
-          if (checked.truncated) return checked.value;
-          return structuredClone(entry);
-        });
-        if (rule.allowedValues.length > 20) truncated = true;
-      }
-    }
-    return {
-      path,
-      type: rule.type ?? null,
-      required: typeof rule.required === "boolean" ? rule.required : undefined,
-      additionalFields: rule.additionalFields ?? undefined,
-      items: rule.items && typeof rule.items === "object" ? { type: rule.items.type ?? null } : null,
-      allowedValues,
-      ...(Array.isArray(rule.allowedValues) ? { allowedValuesCount: rule.allowedValues.length } : {}),
-    };
-  });
-
-  return { rules: slice, redacted, truncated };
 }
 
 export function sanitizeStructuralChanges(structuralResult) {
@@ -374,8 +304,9 @@ export async function persistSuiteCheckRuns({
           baselineCapturedUrl: r.hasBaseline ? sanitizeRequestUrl(r.url || "") : null,
         };
 
-    const rawRules = contract ? contract.validationRules : (r.validationRulesSnapshot ?? null);
-    const rulesInfo = sanitizeValidationRulesSnapshot(rawRules);
+    // Always read validation rules from the stored SuiteRun result snapshot.
+    // Never substitute live Contract.validationRules during initial persistence or retry.
+    const rulesInfo = resolveStoredRulesSnapshot(r);
     const structInfo = sanitizeStructuralChanges(r.structuralChanges);
     const valInfo = sanitizeValidationIssues(r.validationResult);
 
@@ -435,7 +366,7 @@ export async function persistSuiteCheckRuns({
         ? "No validation rules are configured for this endpoint."
         : null,
       outcome,
-      reason: r.skipReason || r.structuralSkipReason || null,
+      reason: r.skipReason || r.structuralSkipReason || (rulesInfo.unavailable ? rulesInfo.unavailableReason : null),
       requestError: r.requestError ? clampString(r.requestError, 500).value : null,
       truncated: Boolean(rulesInfo.truncated || structInfo.truncated || valInfo.truncated),
     };

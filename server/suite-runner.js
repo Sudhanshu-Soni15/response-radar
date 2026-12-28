@@ -20,9 +20,23 @@
 
 import { compareResponses } from "./comparison.js";
 import { validateResponse, validateRules } from "./contract-validator.js";
+import { buildValidationRulesSnapshotMetadata } from "./rules-snapshot.js";
 import { hasStructuredBaseline } from "./url-identity.js";
 
 const CONCURRENCY = 1;
+
+function attachValidationRulesSnapshot(result, rawRules) {
+  try {
+    Object.assign(result, buildValidationRulesSnapshotMetadata(rawRules));
+  } catch (err) {
+    result.validationRulesSnapshotState = "unavailable";
+    result.validationRulesSnapshot = null;
+    result.validationRulesRedacted = false;
+    result.validationRulesTruncated = false;
+    result.validationRulesOmittedCount = 0;
+    result.validationRulesSnapshotError = `Validation rules snapshot could not be captured: ${err?.message || "unknown error"}`;
+  }
+}
 
 /**
  * Run one endpoint and return an EndpointResult.
@@ -66,6 +80,8 @@ async function runEndpoint(contract, performRequest) {
     startedAt,
     finishedAt: null,
   };
+  const preExecutionRules = contract.validationRules;
+  attachValidationRulesSnapshot(result, preExecutionRules);
 
   if (!contract.url) {
     result.requestError = contract.missingReason || "Contract has no URL.";
@@ -75,12 +91,11 @@ async function runEndpoint(contract, performRequest) {
   }
 
   if (contract.status === "archived") {
-    const rawRules = contract.validationRules;
     result.hasBaseline = hasStructuredBaseline(contract.baseline);
     result.hasValidationRules = !(
-      rawRules === null ||
-      rawRules === undefined ||
-      (Array.isArray(rawRules) && rawRules.length === 0)
+      preExecutionRules === null ||
+      preExecutionRules === undefined ||
+      (Array.isArray(preExecutionRules) && preExecutionRules.length === 0)
     );
     result.endpointStatus = "archived";
     result.skipReason = "Endpoint is archived.";
@@ -151,7 +166,7 @@ async function runEndpoint(contract, performRequest) {
     result.structuralSkipReason = "No approved baseline exists for this endpoint.";
   } else if (result.isJson) {
     try {
-      const cmp = compareResponses(contract.baseline, parsed, contract.validationRules);
+      const cmp = compareResponses(contract.baseline, parsed, preExecutionRules);
       result.structuralChanges = cmp;
       if (cmp.summary.breaking > 0) {
         result.structuralStatus = "failed";
@@ -174,7 +189,7 @@ async function runEndpoint(contract, performRequest) {
   //   • null / undefined / []  → no rules configured, skip validation entirely
   //   • non-null, non-array    → stored as wrong type (string, object…) → failed
   //   • non-empty array        → validate rule shapes, then run validateResponse
-  const rawRules = contract.validationRules;
+  const rawRules = preExecutionRules;
   const rulesAbsent = rawRules === null || rawRules === undefined ||
     (Array.isArray(rawRules) && rawRules.length === 0);
   const hasRules = !rulesAbsent;
@@ -208,7 +223,7 @@ async function runEndpoint(contract, performRequest) {
       };
     } else {
       try {
-        const val = validateResponse(parsed, contract.validationRules);
+        const val = validateResponse(parsed, preExecutionRules);
         result.validationResult = val;
         if (!val.passed) {
           result.validationStatus = "failed";
@@ -300,6 +315,7 @@ export async function runSuite(contracts, performRequest, onProgress = null) {
         structuralStatus: "skipped", hasValidationRules: false, validationResult: null,
         validationStatus: "skipped", startedAt: endpointStartedAt, finishedAt: now,
       };
+      attachValidationRulesSnapshot(r, contract?.validationRules);
     }
     results.push(r);
     if (typeof onProgress === "function") {

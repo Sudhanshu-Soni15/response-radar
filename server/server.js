@@ -1051,7 +1051,7 @@ export function createApp({ model = Comparison, contractModel = Contract, baseli
           checkRunModel,
           suiteId: req.params.id,
           suiteRunId: String(runDoc._id),
-          results: runResult.results,
+          results: Array.isArray(runDoc.results) ? runDoc.results : runResult.results,
           contractsById: map,
           executedAt: runDoc.createdAt || new Date(),
         });

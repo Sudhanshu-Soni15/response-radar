@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import mongoose from "mongoose";
 import { CheckRun } from "./db.js";
-import { persistSuiteCheckRuns, sanitizeValidationRulesSnapshot } from "./check-run-service.js";
+import {
+  LEGACY_RULES_SNAPSHOT_UNAVAILABLE_REASON,
+  MAX_STORED_RULES,
+  MAX_STRING_LENGTH,
+  persistSuiteCheckRuns,
+  sanitizeValidationRulesSnapshot,
+} from "./check-run-service.js";
 import { createApp } from "./server.js";
 
 function cloneDoc(value) {
@@ -740,5 +746,287 @@ test("24. local-* IDs rejected with HTTP 400 and no mutation routes exist for Ch
     assert.equal(rPut.status, 404);
     assert.equal(rPatch.status, 404);
     assert.equal(rDel.status, 404);
+  });
+});
+
+// ── Stage 0C.4.1: Durable Validation Rule Snapshots for Recovery ─────────────
+
+test("0C.4.1 (1-5, 9-10): SuiteRun stores exact rules snapshot and retry uses it even after Contract rules change", async () => {
+  const endpointId = makeObjectId();
+  const suiteId = makeObjectId();
+  const originalRules = [
+    { path: "id", type: "number", required: true },
+    { path: "name", type: "string", required: true, allowedValues: ["Ada", "Grace"] },
+  ];
+  await withServer({
+    contracts: [{
+      _id: endpointId,
+      name: "Durable Users",
+      url: "https://api.example.com/durable-users",
+      baseline: { id: 1, name: "Ada" },
+      activeBaselineVersionId: makeObjectId(),
+      activeBaselineVersion: 2,
+      validationRules: originalRules,
+    }],
+    suites: [{ _id: suiteId, name: "Durable Suite", contractIds: [String(endpointId)] }],
+    checkRunOptions: { failNextCreate: 1 },
+  }, async ({ base, contractModel, suiteRunModel, checkRunModel, getLiveCalls }) => {
+    const runRes = await fetch(`${base}/api/suites/${suiteId}/run`, { method: "POST" }).then((r) => r.json());
+    assert.equal(runRes.success, true);
+    assert.equal(runRes.checkRuns.errorCount, 1);
+    assert.equal(runRes.checkRuns.retryAvailable, true);
+    assert.equal(getLiveCalls(), 1);
+    assert.equal(checkRunModel.store.length, 0);
+
+    // Verify stored SuiteRun holds the durable sanitized snapshot before recovery
+    const storedResult = suiteRunModel.store[0].results[0];
+    assert.equal(storedResult.validationRulesSnapshotState, "captured");
+    assert.equal(storedResult.validationRulesRedacted, false);
+    assert.equal(storedResult.validationRulesTruncated, false);
+    assert.equal(storedResult.validationRulesOmittedCount, 0);
+    assert.deepEqual(
+      storedResult.validationRulesSnapshot.map((rule) => rule.path),
+      ["id", "name"],
+    );
+    assert.deepEqual(storedResult.validationRulesSnapshot[1].allowedValues, ["Ada", "Grace"]);
+
+    // Mutate Contract rules AND original in-memory array after the run
+    originalRules[0].path = "mutated_in_memory";
+    contractModel.store[0].validationRules = [
+      { path: "completely_different", type: "boolean", required: true },
+    ];
+
+    // Recover CheckRun from stored SuiteRun without HTTP re-fetch
+    const retry1 = await fetch(`${base}/api/suite-runs/${runRes.run.id}/check-runs/retry`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.equal(retry1.checkRuns.createdCount, 1);
+    assert.equal(retry1.checkRuns.existingCount, 0);
+    assert.equal(getLiveCalls(), 1);
+    assert.equal(checkRunModel.store.length, 1);
+
+    const recovered = checkRunModel.store[0];
+    assert.deepEqual(
+      recovered.validationRulesSnapshot.map((rule) => rule.path),
+      ["id", "name"],
+    );
+    assert.deepEqual(recovered.validationRulesSnapshot[1].allowedValues, ["Ada", "Grace"]);
+
+    // Repeated retry stays idempotent with zero extra HTTP calls
+    const retry2 = await fetch(`${base}/api/suite-runs/${runRes.run.id}/check-runs/retry`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.equal(retry2.checkRuns.createdCount, 0);
+    assert.equal(retry2.checkRuns.existingCount, 1);
+    assert.equal(getLiveCalls(), 1);
+    assert.equal(checkRunModel.store.length, 1);
+  });
+});
+
+test("0C.4.1 (2): Initial persistSuiteCheckRuns consumes SuiteRun snapshot rather than live contract rules", async () => {
+  const endpointId = makeObjectId();
+  const model = makeCheckRunModel();
+  const contractSnapshot = new Map([
+    [String(endpointId), {
+      _id: endpointId,
+      name: "Direct Snapshot Check",
+      url: "https://api.example.com/direct",
+      validationRules: [{ path: "should_not_be_used", type: "boolean", required: true }],
+    }],
+  ]);
+  const outcome = await persistSuiteCheckRuns({
+    checkRunModel: model,
+    suiteId: "s-direct",
+    suiteRunId: "sr-direct",
+    contractsById: contractSnapshot,
+    results: [{
+      contractId: String(endpointId),
+      contractName: "Direct Snapshot Check",
+      url: "https://api.example.com/direct",
+      hasBaseline: false,
+      hasValidationRules: true,
+      validationStatus: "passed",
+      validationRulesSnapshotState: "captured",
+      validationRulesSnapshot: [{
+        path: "captured_from_suite_run",
+        type: "string",
+        required: true,
+        items: null,
+        allowedValues: null,
+      }],
+      validationRulesRedacted: false,
+      validationRulesTruncated: false,
+      validationRulesOmittedCount: 0,
+    }],
+  });
+  assert.equal(outcome.createdCount, 1);
+  assert.equal(model.store[0].validationRulesSnapshot[0].path, "captured_from_suite_run");
+});
+
+test("0C.4.1 (6): Legacy SuiteRun without rules snapshot is marked unavailable and never substitutes current Contract rules", async () => {
+  const endpointId = makeObjectId();
+  const legacyRunId = makeObjectId();
+  await withServer({
+    contracts: [{
+      _id: endpointId,
+      name: "Legacy Endpoint",
+      url: "https://api.example.com/legacy-ep",
+      validationRules: [{ path: "current_rule_must_not_leak", type: "string", required: true }],
+    }],
+    runs: [{
+      _id: legacyRunId,
+      suiteId: String(makeObjectId()),
+      suiteName: "Pre-0C.4.1 Suite",
+      status: "passed",
+      durationMs: 20,
+      summary: { total: 1, passed: 1, failed: 0, warning: 0, skipped: 0 },
+      results: [{
+        contractId: String(endpointId),
+        contractName: "Legacy Endpoint",
+        url: "https://api.example.com/legacy-ep",
+        httpStatus: 200,
+        hasBaseline: false,
+        structuralStatus: "skipped",
+        hasValidationRules: true,
+        validationStatus: "passed",
+        validationResult: { passed: true, issues: [], summary: { total: 1, passed: 1, failed: 0, errors: 0, warnings: 0 } },
+        // Deliberately missing validationRulesSnapshotState / validationRulesSnapshot
+      }],
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    }],
+  }, async ({ base, checkRunModel, getLiveCalls }) => {
+    const retryRes = await fetch(`${base}/api/suite-runs/${legacyRunId}/check-runs/retry`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.equal(retryRes.success, true);
+    assert.equal(retryRes.checkRuns.createdCount, 1);
+    assert.equal(getLiveCalls(), 0);
+
+    const stored = checkRunModel.store[0];
+    assert.deepEqual(stored.validationRulesSnapshot, {
+      unavailable: true,
+      reason: LEGACY_RULES_SNAPSHOT_UNAVAILABLE_REASON,
+    });
+    assert.equal(stored.reason, LEGACY_RULES_SNAPSHOT_UNAVAILABLE_REASON);
+    assert.equal(JSON.stringify(stored).includes("current_rule_must_not_leak"), false);
+    assert.equal(stored.validationStatus, "passed");
+  });
+});
+
+test("0C.4.1 (7): Sensitive values are redacted in the stored SuiteRun rules snapshot", async () => {
+  const endpointId = makeObjectId();
+  const suiteId = makeObjectId();
+  await withServer({
+    contracts: [{
+      _id: endpointId,
+      name: "Secrets API",
+      url: "https://api.example.com/secrets",
+      validationRules: [
+        { path: "credentials.apiKey", type: "string", allowedValues: ["ultra-secret-key"] },
+        { path: "headerHint", type: "string", allowedValues: ["Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig"] },
+      ],
+    }],
+    suites: [{ _id: suiteId, name: "Secrets Suite", contractIds: [String(endpointId)] }],
+  }, async ({ base, suiteRunModel, checkRunModel }) => {
+    const runRes = await fetch(`${base}/api/suites/${suiteId}/run`, { method: "POST" }).then((r) => r.json());
+    assert.equal(runRes.success, true);
+
+    const storedResult = suiteRunModel.store[0].results[0];
+    const suiteRunJson = JSON.stringify(storedResult);
+    assert.equal(suiteRunJson.includes("ultra-secret-key"), false);
+    assert.equal(suiteRunJson.includes("abcdef123456"), false);
+    assert.equal(storedResult.validationRulesSnapshotState, "captured");
+    assert.equal(storedResult.validationRulesRedacted, true);
+    assert.deepEqual(storedResult.validationRulesSnapshot[0].allowedValues, ["[REDACTED]"]);
+    assert.deepEqual(storedResult.validationRulesSnapshot[1].allowedValues, ["[REDACTED]"]);
+
+    const checkRun = checkRunModel.store[0];
+    assert.equal(checkRun.validationRulesRedacted, true);
+    assert.deepEqual(checkRun.validationRulesSnapshot[0].allowedValues, ["[REDACTED]"]);
+  });
+});
+
+test("0C.4.1 (8): Stored SuiteRun rules snapshot is bounded and tracks truncation and omittedCount", async () => {
+  const endpointId = makeObjectId();
+  const suiteId = makeObjectId();
+  const totalRules = MAX_STORED_RULES + 17;
+  const rules = Array.from({ length: totalRules }, (_, i) => ({
+    path: i === 0 ? "p".repeat(MAX_STRING_LENGTH + 40) : `field_${i}`,
+    type: "string",
+    required: false,
+    ...(i === 1 ? { allowedValues: Array.from({ length: 25 }, (__, j) => `v_${j}`) } : {}),
+  }));
+  await withServer({
+    contracts: [{
+      _id: endpointId,
+      name: "Bounded Rules API",
+      url: "https://api.example.com/bounded",
+      validationRules: rules,
+    }],
+    suites: [{ _id: suiteId, name: "Bounded Suite", contractIds: [String(endpointId)] }],
+    checkRunOptions: { failNextCreate: 1 },
+  }, async ({ base, suiteRunModel, checkRunModel }) => {
+    const runRes = await fetch(`${base}/api/suites/${suiteId}/run`, { method: "POST" }).then((r) => r.json());
+    assert.equal(runRes.success, true);
+
+    const storedResult = suiteRunModel.store[0].results[0];
+    assert.equal(storedResult.validationRulesSnapshotState, "captured");
+    assert.equal(storedResult.validationRulesSnapshot.length, MAX_STORED_RULES);
+    assert.equal(storedResult.validationRulesTruncated, true);
+    assert.equal(storedResult.validationRulesOmittedCount, 17);
+    assert.equal(storedResult.validationRulesSnapshot[0].path.length, MAX_STRING_LENGTH + 1);
+    assert.equal(storedResult.validationRulesSnapshot[1].allowedValues.length, 20);
+    assert.equal(storedResult.validationRulesSnapshot[1].allowedValuesCount, 25);
+
+    // Retry propagates truncated flag onto recovered CheckRun
+    const retryRes = await fetch(`${base}/api/suite-runs/${runRes.run.id}/check-runs/retry`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.equal(retryRes.checkRuns.createdCount, 1);
+    assert.equal(checkRunModel.store[0].truncated, true);
+    assert.equal(checkRunModel.store[0].validationRulesSnapshot.length, MAX_STORED_RULES);
+  });
+});
+
+test("0C.4.1 (11): No-rules endpoints (null, undefined, []) preserve explicit unconfigured/skipped state", async () => {
+  const epNull = makeObjectId();
+  const epUndef = makeObjectId();
+  const epEmpty = makeObjectId();
+  const suiteId = makeObjectId();
+  await withServer({
+    contracts: [
+      { _id: epNull, name: "Null Rules", url: "https://api.example.com/r-null", validationRules: null },
+      { _id: epUndef, name: "Undef Rules", url: "https://api.example.com/r-undef" },
+      { _id: epEmpty, name: "Empty Rules", url: "https://api.example.com/r-empty", validationRules: [] },
+    ],
+    suites: [{ _id: suiteId, name: "No Rules Suite", contractIds: [String(epNull), String(epUndef), String(epEmpty)] }],
+    checkRunOptions: { failNextCreate: 3 },
+  }, async ({ base, suiteRunModel, checkRunModel, getLiveCalls }) => {
+    const runRes = await fetch(`${base}/api/suites/${suiteId}/run`, { method: "POST" }).then((r) => r.json());
+    assert.equal(runRes.success, true);
+    assert.equal(getLiveCalls(), 3);
+    assert.equal(checkRunModel.store.length, 0);
+
+    for (const storedResult of suiteRunModel.store[0].results) {
+      assert.equal(storedResult.hasValidationRules, false);
+      assert.equal(storedResult.validationRulesSnapshotState, "none");
+      assert.equal(storedResult.validationRulesSnapshot, null);
+      assert.equal(storedResult.validationRulesRedacted, false);
+      assert.equal(storedResult.validationRulesTruncated, false);
+      assert.equal(storedResult.validationRulesOmittedCount, 0);
+      assert.equal(storedResult.validationStatus, "skipped");
+    }
+
+    const retryRes = await fetch(`${base}/api/suite-runs/${runRes.run.id}/check-runs/retry`, {
+      method: "POST",
+    }).then((r) => r.json());
+    assert.equal(retryRes.checkRuns.createdCount, 3);
+    assert.equal(getLiveCalls(), 3);
+    for (const cr of checkRunModel.store) {
+      assert.equal(cr.validationConfigured, false);
+      assert.equal(cr.validationStatus, "skipped");
+      assert.equal(cr.validationRulesSnapshot, null);
+      assert.equal(cr.outcome, "skipped");
+    }
   });
 });
